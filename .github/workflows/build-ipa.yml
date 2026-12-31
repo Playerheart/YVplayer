@@ -1,9 +1,10 @@
 name: Build LosslessPlayer IPA
 
 on:
-  push:
-    branches: [ main, master ]
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -19,6 +20,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Select Xcode
         run: |
@@ -30,6 +33,23 @@ jobs:
         run: |
           rm -rf "$BUILD_DIR"
           mkdir -p "$BUILD_DIR"
+
+      - name: Determine next version (1.x)
+        id: version
+        run: |
+          git fetch --tags --force
+          LAST_MINOR=$(git tag -l 'v1.*' '1.*' | sed -E 's/^v?1\.([0-9]+)$/\1/' \vert{} grep -E '^[0-9]+$' | sort -n | tail -n 1 || true)
+          if [ -z "$LAST_MINOR" ]; then
+            NEXT_MINOR=1
+          else
+            NEXT_MINOR=$((LAST_MINOR + 1))
+          fi
+          NEXT_VERSION="1.${NEXT_MINOR}"
+          NEXT_TAG="v${NEXT_VERSION}"
+          echo "version=${NEXT_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "minor=${NEXT_MINOR}" >> "$GITHUB_OUTPUT"
+          echo "tag=${NEXT_TAG}" >> "$GITHUB_OUTPUT"
+          echo "Next version: ${NEXT_VERSION} (tag:${NEXT_TAG})"
 
       - name: Verify Swift syntax & detect project
         id: detect
@@ -82,6 +102,8 @@ jobs:
             -destination 'generic/platform=iOS' \
             -derivedDataPath "$BUILD_DIR/DerivedData" \
             -archivePath "$BUILD_DIR/$PROJECT_NAME.xcarchive" \
+            MARKETING_VERSION="${{ steps.version.outputs.version }}" \
+            CURRENT_PROJECT_VERSION="${{ steps.version.outputs.minor }}" \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
@@ -166,6 +188,7 @@ jobs:
           if summary_path:
               with open(summary_path, "a", encoding="utf-8") as s:
                   s.write("## Отчёт сборки\n\n")
+                  s.write(f"- Версия: **${{ steps.version.outputs.version }}**\n")
                   s.write(f"- Ошибок: **{len(errors)}**\n")
                   s.write(f"- Предупреждений: **{len(warnings)}**\n\n")
                   if errors:
@@ -190,6 +213,8 @@ jobs:
 
       - name: Package unsigned IPA
         run: |
+          VERSION="${{ steps.version.outputs.version }}"
+          IPA_PATH="$BUILD_DIR/${PROJECT_NAME}-${VERSION}.ipa"
           APP_PATH="$BUILD_DIR/$PROJECT_NAME.xcarchive/Products/Applications/$PROJECT_NAME.app"
           if [ ! -d "$APP_PATH" ]; then
             APP_PATH=$(find "$BUILD_DIR/$PROJECT_NAME.xcarchive/Products/Applications" -maxdepth 1 -name "*.app" | head -n 1)
@@ -198,18 +223,30 @@ jobs:
             echo "::error::Не найден .app внутри архива"
             exit 1
           fi
-          rm -rf Payload "$BUILD_DIR/$PROJECT_NAME.ipa"
+          rm -rf Payload "$IPA_PATH"
           mkdir -p Payload
           cp -R "$APP_PATH" Payload/
-          zip -qry "$BUILD_DIR/$PROJECT_NAME.ipa" Payload
+          zip -qry "$IPA_PATH" Payload
           rm -rf Payload
-          ls -lh "$BUILD_DIR/$PROJECT_NAME.ipa"
+          ls -lh "$IPA_PATH"
+
+      - name: Publish GitHub Pre-Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ steps.version.outputs.tag }}"
+          VERSION="${{ steps.version.outputs.version }}"
+          IPA_PATH="$BUILD_DIR/${PROJECT_NAME}-${VERSION}.ipa"
+          gh release create "$TAG" "$IPA_PATH" \
+            --prerelease \
+            --title "${PROJECT_NAME} ${VERSION}" \
+            --notes "Автоматическая сборка ${VERSION} (pre-release)"
 
       - name: Upload unsigned IPA
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ env.PROJECT_NAME }}-unsigned-ipa
-          path: ${{ env.BUILD_DIR }}/${{ env.PROJECT_NAME }}.ipa
+          name: ${{ env.PROJECT_NAME }}-${{ steps.version.outputs.version }}-unsigned-ipa
+          path: ${{ env.BUILD_DIR }}/${{ env.PROJECT_NAME }}-${{ steps.version.outputs.version }}.ipa
           if-no-files-found: error
 
       - name: Upload build logs and error report
