@@ -33,11 +33,15 @@ struct TrackItem: Identifiable, Codable, Equatable {
 
 final class TrackLibraryStore: ObservableObject {
     @Published private(set) var tracks: [TrackItem] = []
+    @Published private(set) var isRefreshing = false
     @Published var lastImportMessage: String?
 
     private let fm = FileManager.default
     private let indexFileName = "library_index.json"
     private let placeholderFileName = "put_audio_here.txt"
+    private let supportedExtensions: Set<String> = [
+        "flac", "m4a", "wav", "alac", "mp3", "aiff", "aif", "aac", "caf"
+    ]
 
     var documentsDirectory: URL {
         fm.urls(for: .documentDirectory, in: .userDomainMask).first!
@@ -62,6 +66,9 @@ final class TrackLibraryStore: ObservableObject {
     init() {
         ensureSandboxStructure()
         loadIndex()
+        Task {
+            await rescanSandbox(silent: true)
+        }
     }
 
     private func ensureSandboxStructure() {
@@ -79,6 +86,91 @@ final class TrackLibraryStore: ObservableObject {
 
     func fileURL(for track: TrackItem) -> URL {
         tracksDirectory.appendingPathComponent(track.fileName)
+    }
+
+    func rescanSandbox(silent: Bool = false) async {
+        await MainActor.run {
+            self.isRefreshing = true
+        }
+
+        ensureSandboxStructure()
+        moveRootAudioFilesIntoTracks()
+
+        let existingByName = await MainActor.run {
+            Dictionary(uniqueKeysWithValues: self.tracks.map { ($0.fileName, $0) })
+        }
+
+        let entries = (try? fm.contentsOfDirectory(
+            at: tracksDirectory,
+            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        )) ?? []
+
+        var updatedTracks: [TrackItem] = []
+        var addedCount = 0
+
+        for url in entries {
+            let ext = url.pathExtension.lowercased()
+            guard supportedExtensions.contains(ext) else { continue }
+
+            let name = url.lastPathComponent
+            if let existing = existingByName[name] {
+                updatedTracks.append(existing)
+                continue
+            }
+
+            let attrs = try? fm.attributesOfItem(atPath: url.path)
+            let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+            let audioInfo = inspectAudioFile(at: url)
+            let meta = await extractMetadata(from: url)
+
+            let item = TrackItem(
+                id: UUID(),
+                fileName: name,
+                title: meta.title ?? url.deletingPathExtension().lastPathComponent,
+                artist: meta.artist ?? "Локальный файл",
+                fileExtension: ext.uppercased(),
+                fileSizeBytes: size,
+                sampleRate: audioInfo.sampleRate,
+                channelCount: audioInfo.channels,
+                duration: audioInfo.duration,
+                addedAt: Date()
+            )
+            updatedTracks.append(item)
+            addedCount += 1
+        }
+
+        updatedTracks.sort { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
+        let snapshot = updatedTracks
+        let addedSnapshot = addedCount
+
+        await MainActor.run {
+            self.tracks = snapshot
+            self.saveIndex()
+            self.isRefreshing = false
+            if !silent || addedSnapshot > 0 {
+                if addedSnapshot > 0 {
+                    self.lastImportMessage = "Обновлено: добавлено \(addedSnapshot), всего треков: \(snapshot.count)."
+                } else {
+                    self.lastImportMessage = "Список обновлён. Треков в песочнице: \(snapshot.count)."
+                }
+            }
+        }
+    }
+
+    private func moveRootAudioFilesIntoTracks() {
+        let rootEntries = (try? fm.contentsOfDirectory(
+            at: documentsDirectory,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        )) ?? []
+
+        for url in rootEntries {
+            let ext = url.pathExtension.lowercased()
+            guard supportedExtensions.contains(ext) else { continue }
+            let destination = uniqueDestinationURL(for: url.lastPathComponent)
+            try? fm.moveItem(at: url, to: destination)
+        }
     }
 
     func importTracks(from urls: [URL]) async -> [TrackItem] {
@@ -955,7 +1047,8 @@ struct LibrarySheet: View {
                     Section {
                         Text(msg)
                             .font(.footnote)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(msg.contains("Ошибка") ? Color.red : Color.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
 
@@ -967,7 +1060,7 @@ struct LibrarySheet: View {
                                 .foregroundStyle(.secondary)
                             Text("В песочнице пока нет треков")
                                 .font(.headline)
-                            Text("Нажмите «Импорт», отметьте один или несколько аудиофайлов в «Файлах» — они скопируются в приложение.")
+                            Text("Нажмите кнопку обновления, если вы добавили файлы в папку Tracks вручную, или «Импорт» для выбора из «Файлов».")
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
                                 .multilineTextAlignment(.center)
@@ -1006,11 +1099,29 @@ struct LibrarySheet: View {
             }
             .navigationTitle("Треки")
             .navigationBarTitleDisplayMode(.inline)
+            .onAppear {
+                Task {
+                    await library.rescanSandbox(silent: true)
+                }
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Закрыть") { dismiss() }
                 }
-                ToolbarItem(placement: .primaryAction) {
+                ToolbarItemGroup(placement: .primaryAction) {
+                    Button {
+                        Task {
+                            await library.rescanSandbox(silent: false)
+                        }
+                    } label: {
+                        if library.isRefreshing {
+                            ProgressView()
+                        } else {
+                            Label("Обновить", systemImage: "arrow.clockwise")
+                        }
+                    }
+                    .disabled(library.isRefreshing)
+
                     Button {
                         onImportTap()
                     } label: {
@@ -1146,11 +1257,13 @@ struct DiagnosticsSheet: View {
 }
 
 struct ContentView: View {
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var library = TrackLibraryStore()
     @StateObject private var audio = AudioEngineManager()
     @StateObject private var diagnostics = HardwareDiagnosticsManager()
 
     @State private var showImporter = false
+    @State private var pendingImportAfterSheet = false
     @State private var showLibrarySheet = false
     @State private var showDiagnosticsSheet = false
     @State private var isDraggingSlider = false
@@ -1158,7 +1271,7 @@ struct ContentView: View {
 
     private var importContentTypes: [UTType] {
         var types: [UTType] = [.audio]
-        for ext in ["flac", "m4a", "wav", "alac", "mp3", "aiff"] {
+        for ext in ["flac", "m4a", "wav", "alac", "mp3", "aiff", "aif", "aac", "caf"] {
             if let type = UTType(filenameExtension: ext) {
                 types.append(type)
             }
@@ -1199,6 +1312,13 @@ struct ContentView: View {
             audio.onNextTrack = { selectAdjacentTrack(offset: 1) }
             audio.onPreviousTrack = { selectAdjacentTrack(offset: -1) }
         }
+        .onChange(of: scenePhase) { _, newPhase in
+            if newPhase == .active {
+                Task {
+                    await library.rescanSandbox(silent: true)
+                }
+            }
+        }
         .fileImporter(
             isPresented: $showImporter,
             allowedContentTypes: importContentTypes,
@@ -1219,15 +1339,18 @@ struct ContentView: View {
                 library.lastImportMessage = "Ошибка выбора файла: \(error.localizedDescription)"
             }
         }
-        .sheet(isPresented: $showLibrarySheet) {
+        .sheet(isPresented: $showLibrarySheet, onDismiss: {
+            if pendingImportAfterSheet {
+                pendingImportAfterSheet = false
+                showImporter = true
+            }
+        }) {
             LibrarySheet(
                 library: library,
                 audio: audio,
                 onImportTap: {
+                    pendingImportAfterSheet = true
                     showLibrarySheet = false
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                        showImporter = true
-                    }
                 }
             )
         }
