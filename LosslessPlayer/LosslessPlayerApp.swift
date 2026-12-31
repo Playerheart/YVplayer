@@ -83,11 +83,12 @@ struct SystemVolumeSlider: UIViewRepresentable {
 
 struct AmbientBackgroundView: View {
     let artwork: UIImage?
+    var useArtworkGradient: Bool = false
 
     var body: some View {
         GeometryReader { geo in
             ZStack {
-                if let artwork {
+                if useArtworkGradient, let artwork {
                     Image(uiImage: artwork)
                         .resizable()
                         .scaledToFill()
@@ -130,6 +131,8 @@ struct ContentView: View {
     @State private var isDraggingSlider = false
     @State private var dragValue: TimeInterval = 0
 
+    private let enableArtworkGradient = false
+
     private var importContentTypes: [UTType] {
         var types: [UTType] = [.audio]
         for ext in ["flac", "m4a", "wav", "alac", "mp3", "aiff", "aif", "aac", "caf"] {
@@ -167,7 +170,10 @@ struct ContentView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background {
-            AmbientBackgroundView(artwork: audio.artwork)
+            AmbientBackgroundView(
+                artwork: audio.artwork,
+                useArtworkGradient: enableArtworkGradient
+            )
         }
         .clipped()
         .onAppear {
@@ -267,9 +273,6 @@ struct ContentView: View {
                                 .font(.caption.weight(.bold).monospaced())
                                 .foregroundStyle(.white.opacity(0.45))
                                 .tracking(3)
-                            Text("5 GHz • CoreAudio Engine")
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundStyle(.green.opacity(0.65))
                         }
                     }
                 }
