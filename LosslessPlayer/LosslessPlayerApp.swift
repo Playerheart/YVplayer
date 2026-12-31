@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import AVFoundation
 import AVKit
 import MediaPlayer
@@ -179,16 +180,9 @@ final class TrackLibraryStore: ObservableObject {
         var lastErrorText: String?
 
         for url in urls {
-            let accessing = url.startAccessingSecurityScopedResource()
-            defer {
-                if accessing {
-                    url.stopAccessingSecurityScopedResource()
-                }
-            }
-
             let targetURL = uniqueDestinationURL(for: url.lastPathComponent)
             do {
-                try coordinatedCopy(from: url, to: targetURL)
+                try copyIntoSandbox(from: url, to: targetURL)
                 let attrs = try? fm.attributesOfItem(atPath: targetURL.path)
                 let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
 
@@ -221,6 +215,7 @@ final class TrackLibraryStore: ObservableObject {
         await MainActor.run {
             if !importedSnapshot.isEmpty {
                 self.tracks.insert(contentsOf: importedSnapshot, at: 0)
+                self.tracks.sort { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
                 self.saveIndex()
             }
             if importedSnapshot.isEmpty && skippedCount > 0 {
@@ -236,7 +231,7 @@ final class TrackLibraryStore: ObservableObject {
                     self.lastImportMessage = "Импортировано: \(importedSnapshot.count), пропущено: \(skippedCount)."
                 }
             } else {
-                self.lastImportMessage = "Импортировано в песочницу: \(importedSnapshot.count)."
+                self.lastImportMessage = "Скопировано в песочницу: \(importedSnapshot.count)."
             }
         }
         return importedSnapshot
@@ -252,32 +247,30 @@ final class TrackLibraryStore: ObservableObject {
         saveIndex()
     }
 
-    private func coordinatedCopy(from sourceURL: URL, to destinationURL: URL) throws {
-        var coordinationError: NSError?
-        var copyError: Error?
-
-        let coordinator = NSFileCoordinator(filePresenter: nil)
-        coordinator.coordinate(readingItemAt: sourceURL, options: [.withoutChanges], error: &coordinationError) { readableURL in
-            do {
-                if fm.fileExists(atPath: destinationURL.path) {
-                    try fm.removeItem(at: destinationURL)
-                }
-                do {
-                    try fm.copyItem(at: readableURL, to: destinationURL)
-                } catch {
-                    let data = try Data(contentsOf: readableURL)
-                    try data.write(to: destinationURL, options: .atomic)
-                }
-            } catch {
-                copyError = error
+    private func copyIntoSandbox(from sourceURL: URL, to destinationURL: URL) throws {
+        ensureSandboxStructure()
+        let accessing = sourceURL.startAccessingSecurityScopedResource()
+        defer {
+            if accessing {
+                sourceURL.stopAccessingSecurityScopedResource()
             }
         }
 
-        if let coordinationError {
-            throw coordinationError
+        if fm.fileExists(atPath: destinationURL.path) {
+            try fm.removeItem(at: destinationURL)
         }
-        if let copyError {
-            throw copyError
+
+        do {
+            try fm.copyItem(at: sourceURL, to: destinationURL)
+            return
+        } catch {
+            do {
+                try fm.moveItem(at: sourceURL, to: destinationURL)
+                return
+            } catch {
+                let data = try Data(contentsOf: sourceURL, options: .mappedIfSafe)
+                try data.write(to: destinationURL, options: .atomic)
+            }
         }
     }
 
@@ -338,6 +331,44 @@ final class TrackLibraryStore: ObservableObject {
     private func saveIndex() {
         guard let data = try? JSONEncoder().encode(tracks) else { return }
         try? data.write(to: indexURL, options: .atomic)
+    }
+}
+
+struct DocumentPickerView: UIViewControllerRepresentable {
+    let contentTypes: [UTType]
+    let onPick: ([URL]) -> Void
+    let onCancel: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onPick: onPick, onCancel: onCancel)
+    }
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: contentTypes, asCopy: true)
+        picker.allowsMultipleSelection = true
+        picker.shouldShowFileExtensions = true
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {}
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        let onPick: ([URL]) -> Void
+        let onCancel: () -> Void
+
+        init(onPick: @escaping ([URL]) -> Void, onCancel: @escaping () -> Void) {
+            self.onPick = onPick
+            self.onCancel = onCancel
+        }
+
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            onPick(urls)
+        }
+
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+            onCancel()
+        }
     }
 }
 
@@ -583,7 +614,7 @@ final class AudioEngineManager: ObservableObject {
 
     private func configureSession() {
         do {
-            try session.setCategory(.playback, mode: .default, options: [.allowAirPlay])
+            try session.setCategory(.playback, mode: .default)
             try? session.setPreferredSampleRate(48000)
             try session.setActive(true)
             errorMessage = nil
@@ -1319,25 +1350,26 @@ struct ContentView: View {
                 }
             }
         }
-        .fileImporter(
-            isPresented: $showImporter,
-            allowedContentTypes: importContentTypes,
-            allowsMultipleSelection: true
-        ) { result in
-            switch result {
-            case .success(let urls):
-                guard !urls.isEmpty else { return }
-                Task {
-                    let added = await library.importTracks(from: urls)
-                    if audio.currentTrack == nil, let first = added.first {
-                        await MainActor.run {
-                            audio.loadAndPlay(track: first, url: library.fileURL(for: first))
+        .sheet(isPresented: $showImporter) {
+            DocumentPickerView(
+                contentTypes: importContentTypes,
+                onPick: { urls in
+                    showImporter = false
+                    guard !urls.isEmpty else { return }
+                    Task {
+                        let added = await library.importTracks(from: urls)
+                        if audio.currentTrack == nil, let first = added.first {
+                            await MainActor.run {
+                                audio.loadAndPlay(track: first, url: library.fileURL(for: first))
+                            }
                         }
                     }
+                },
+                onCancel: {
+                    showImporter = false
                 }
-            case .failure(let error):
-                library.lastImportMessage = "Ошибка выбора файла: \(error.localizedDescription)"
-            }
+            )
+            .ignoresSafeArea()
         }
         .sheet(isPresented: $showLibrarySheet, onDismiss: {
             if pendingImportAfterSheet {
