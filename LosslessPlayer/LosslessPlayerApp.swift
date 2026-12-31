@@ -437,8 +437,6 @@ final class AudioEngineManager: ObservableObject {
 
     init() {
         DarwinCommandBridge.registerIfNeeded()
-        configureSession()
-        setupEngineIfNeeded()
         setupRemoteCommands()
         updateRouteInfo()
 
@@ -473,8 +471,9 @@ final class AudioEngineManager: ObservableObject {
     private func configureSession() {
         do {
             try session.setCategory(.playback, mode: .default, options: [.allowAirPlay])
-            try session.setPreferredSampleRate(48000)
+            try? session.setPreferredSampleRate(48000)
             try session.setActive(true)
+            errorMessage = nil
         } catch {
             errorMessage = "Ошибка AVAudioSession: \(error.localizedDescription)"
         }
@@ -539,9 +538,9 @@ final class AudioEngineManager: ObservableObject {
     }
 
     private func startEngineIfNeeded() {
-        guard !engine.isRunning else { return }
         configureSession()
         setupEngineIfNeeded()
+        guard !engine.isRunning else { return }
         do {
             try engine.start()
         } catch {
@@ -552,6 +551,7 @@ final class AudioEngineManager: ObservableObject {
     func loadAndPlay(track: TrackItem, url: URL) {
         do {
             let file = try AVAudioFile(forReading: url)
+            setupEngineIfNeeded()
             scheduleToken = UUID()
             playerNode.stop()
 
@@ -1281,7 +1281,7 @@ struct ContentView: View {
 
     private var trackHeader: some View {
         HStack(alignment: .center, spacing: 12) {
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: 4) {
                 Text(audio.trackTitle)
                     .font(.title3.weight(.bold))
                     .foregroundStyle(.white)
@@ -1296,12 +1296,14 @@ struct ContentView: View {
                     Text(error)
                         .font(.caption)
                         .foregroundStyle(.red.opacity(0.95))
-                        .lineLimit(2)
-                } else if let importMessage = library.lastImportMessage {
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                if let importMessage = library.lastImportMessage {
                     Text(importMessage)
                         .font(.caption)
                         .foregroundStyle(importMessage.contains("Ошибка") ? Color.red.opacity(0.95) : Color.white.opacity(0.75))
-                        .lineLimit(3)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
 
