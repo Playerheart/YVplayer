@@ -279,10 +279,13 @@ struct ContentView: View {
     @StateObject private var library = TrackLibraryStore()
     @StateObject private var audio = AudioEngineManager()
     @StateObject private var diagnostics = HardwareDiagnosticsManager()
+    @StateObject private var extensionStore = ExtensionStore()
+    @StateObject private var extensionRuntime = ExtensionRuntime()
 
     @State private var showImporter = false
     @State private var pendingImportAfterSheet = false
     @State private var showLibrarySheet = false
+    @State private var showExtensionsSheet = false
     @State private var showDiagnosticsSheet = false
     @State private var trackForPlaylist: TrackItem?
     @State private var isDraggingSlider = false
@@ -405,6 +408,18 @@ struct ContentView: View {
                     showLibrarySheet = false
                 }
             )
+        }
+        .sheet(isPresented: $showExtensionsSheet) {
+            ExtensionsAndDownloadsSheet(
+                store: extensionStore,
+                runtime: extensionRuntime,
+                tracksDirectory: library.tracksDirectory,
+                onTrackDownloaded: { _ in
+                    await library.rescanSandbox(silent: false)
+                }
+            )
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
         }
         .sheet(item: $trackForPlaylist) { track in
             AddToPlaylistSheet(library: library, track: track)
@@ -658,7 +673,7 @@ struct ContentView: View {
     }
 
     private var bottomBar: some View {
-        HStack {
+        HStack(spacing: 0) {
             Button {
                 showLibrarySheet = true
             } label: {
@@ -667,19 +682,23 @@ struct ContentView: View {
                     .foregroundStyle(Color.white.opacity(0.75))
                     .frame(width: 44, height: 44)
             }
+            .frame(maxWidth: .infinity)
+            .accessibilityLabel("Медиатека")
 
-            Spacer()
-
-            VStack(spacing: 2) {
-                RoutePickerView()
-                    .frame(width: 34, height: 34)
-                Text(audio.routeName)
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(Color.white.opacity(0.68))
-                    .lineLimit(1)
+            Button {
+                showExtensionsSheet = true
+            } label: {
+                Image(systemName: "arrow.down.circle")
+                    .font(.system(size: 20, weight: .medium))
+                    .foregroundStyle(Color.white.opacity(0.75))
+                    .frame(width: 44, height: 44)
             }
+            .frame(maxWidth: .infinity)
+            .accessibilityLabel("Загрузки и плагины")
 
-            Spacer()
+            RoutePickerView()
+                .frame(width: 34, height: 34)
+                .frame(maxWidth: .infinity)
 
             Button {
                 showDiagnosticsSheet = true
@@ -689,6 +708,8 @@ struct ContentView: View {
                     .foregroundStyle(Color.white.opacity(0.75))
                     .frame(width: 44, height: 44)
             }
+            .frame(maxWidth: .infinity)
+            .accessibilityLabel("Диагностика")
         }
     }
 
