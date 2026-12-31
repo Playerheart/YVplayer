@@ -37,10 +37,14 @@ final class TrackLibraryStore: ObservableObject {
 
     private let fm = FileManager.default
     private let indexFileName = "library_index.json"
+    private let placeholderFileName = "put_audio_here.txt"
+
+    var documentsDirectory: URL {
+        fm.urls(for: .documentDirectory, in: .userDomainMask).first!
+    }
 
     var tracksDirectory: URL {
-        let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first!
-        let dir = docs.appendingPathComponent("Tracks", isDirectory: true)
+        let dir = documentsDirectory.appendingPathComponent("Tracks", isDirectory: true)
         if !fm.fileExists(atPath: dir.path) {
             try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
         }
@@ -48,12 +52,29 @@ final class TrackLibraryStore: ObservableObject {
     }
 
     private var indexURL: URL {
-        let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first!
-        return docs.appendingPathComponent(indexFileName)
+        documentsDirectory.appendingPathComponent(indexFileName)
+    }
+
+    private var placeholderURL: URL {
+        documentsDirectory.appendingPathComponent(placeholderFileName)
     }
 
     init() {
+        ensureSandboxStructure()
         loadIndex()
+    }
+
+    private func ensureSandboxStructure() {
+        let dir = tracksDirectory
+        if !fm.fileExists(atPath: dir.path) {
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        if !fm.fileExists(atPath: placeholderURL.path) {
+            fm.createFile(atPath: placeholderURL.path, contents: Data(), attributes: nil)
+        }
+        if !fm.fileExists(atPath: indexURL.path) {
+            try? Data("[]".utf8).write(to: indexURL, options: .atomic)
+        }
     }
 
     func fileURL(for track: TrackItem) -> URL {
