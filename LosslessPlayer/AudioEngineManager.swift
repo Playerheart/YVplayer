@@ -84,12 +84,11 @@ final class AudioEngineManager: ObservableObject {
     @Published var peakDBFS: Float = -96.0
     @Published var rmsDBFS: Float = -96.0
 
-    // Визуализация (расчёт FFT выполняется ТОЛЬКО когда activeVisualMode != .artwork)
-    static let visualizerBandCount = 40
+    static let visualizerBandCount = 48
     static let spectrogramHistoryDepth = 26
-    @Published var spectrumBands: [Float] = Array(repeating: 0, count: 40)
+    @Published var spectrumBands: [Float] = Array(repeating: 0, count: 48)
     @Published var spectrogramHistory: [[Float]] = Array(
-        repeating: Array(repeating: 0, count: 40),
+        repeating: Array(repeating: 0, count: 48),
         count: 26
     )
 
@@ -384,7 +383,6 @@ final class AudioEngineManager: ObservableObject {
                 self.rmsDBFS = rmsDB
 
                 if let bands = computedBands {
-                    // Лёгкое сглаживание для плавного движения столбиков
                     var smoothed = self.spectrumBands
                     if smoothed.count != bands.count {
                         smoothed = bands
@@ -392,8 +390,8 @@ final class AudioEngineManager: ObservableObject {
                         for i in 0..<bands.count {
                             let target = bands[i]
                             smoothed[i] = target > smoothed[i]
-                                ? smoothed[i] * 0.35 + target * 0.65
-                                : smoothed[i] * 0.72 + target * 0.28
+                                ? smoothed[i] * 0.28 + target * 0.72
+                                : smoothed[i] * 0.76 + target * 0.24
                         }
                     }
                     self.spectrumBands = smoothed
@@ -420,7 +418,6 @@ final class AudioEngineManager: ObservableObject {
         let copyCount = min(frames, fftSize)
         let chCount = Int(buffer.format.channelCount)
 
-        // Моно-микс с окном Ханна
         for i in 0..<fftSize {
             if i < copyCount {
                 var sum: Float = 0
@@ -447,27 +444,44 @@ final class AudioEngineManager: ObservableObject {
             }
         }
 
-        // Логарифмическое разбиение спектра на N полос (бас -> средние -> высокие)
+        let normScale = Float(2.0) / Float(fftSize)
+        let sampleRate = Float(max(buffer.format.sampleRate, 44100))
+        let binFreq = sampleRate / Float(fftSize)
+        let minFreq: Float = 35.0
+        let maxFreq = min(Float(16000.0), sampleRate * 0.48)
+        let freqRatio = maxFreq / minFreq
         let bandCount = Self.visualizerBandCount
         var bands = [Float](repeating: 0, count: bandCount)
-        let minBin = 2
-        let maxBin = halfSize - 1
-        let ratio = Float(maxBin) / Float(minBin)
 
         for i in 0..<bandCount {
-            let startF = Float(minBin) * pow(ratio, Float(i) / Float(bandCount))
-            let endF = Float(minBin) * pow(ratio, Float(i + 1) / Float(bandCount))
-            let startBin = max(minBin, Int(startF))
-            let endBin = max(startBin + 1, min(maxBin, Int(endF)))
+            let t0 = Float(i) / Float(bandCount)
+            let t1 = Float(i + 1) / Float(bandCount)
+            let f0 = minFreq * pow(freqRatio, t0)
+            let f1 = minFreq * pow(freqRatio, t1)
 
-            var maxMag: Float = 0
+            let startBin = max(1, min(halfSize - 2, Int(floor(f0 / binFreq))))
+            let endBin = max(startBin + 1, min(halfSize - 1, Int(ceil(f1 / binFreq))))
+
+            var sumPower: Float = 0
+            var maxPower: Float = 0
+            let count = Float(endBin - startBin)
             for b in startBin..<endBin {
-                if magnitudes[b] > maxMag { maxMag = magnitudes[b] }
+                let p = magnitudes[b]
+                sumPower += p
+                if p > maxPower { maxPower = p }
             }
 
-            let db = 10.0 * log10(max(maxMag, 1e-7))
-            let normalized = (db + 42.0) / 56.0
-            bands[i] = max(0, min(1, normalized))
+            let blendedPower = maxPower * 0.55 + (sumPower / max(count, 1)) * 0.45
+            let amplitude = sqrt(max(blendedPower, 0)) * normScale
+            let rawDB = 20.0 * log10(max(amplitude, 1e-6))
+
+            // Лёгкий наклон в сторону СЧ/ВЧ (+12 дБ к верхнему краю) для баланса как в EQ AirPods
+            let tiltDB = t0 * 12.0
+            let adjustedDB = rawDB + tiltDB
+
+            let normalized = (adjustedDB + 56.0) / 56.0
+            let clamped = max(0, min(1, normalized))
+            bands[i] = pow(clamped, 1.35)
         }
 
         return bands
