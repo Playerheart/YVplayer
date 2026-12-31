@@ -971,6 +971,31 @@ struct DiagnosticsSheet: View {
     var body: some View {
         NavigationStack {
             List {
+                Section {
+                    HStack(spacing: 14) {
+                        if let icon = UIImage(named: "AppIcon") {
+                            Image(uiImage: icon)
+                                .resizable()
+                                .frame(width: 52, height: 52)
+                                .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                        } else {
+                            Image(systemName: "waveform.path.ecg")
+                                .font(.title)
+                                .foregroundStyle(.pink)
+                                .frame(width: 52, height: 52)
+                                .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 11))
+                        }
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Lossless Route Diagnostics")
+                                .font(.headline)
+                            Text("AirPods Pro 3 & iPhone Air / 5GHz Research")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+
                 Section("AVAudioSession (выход iOS)") {
                     LabeledContent("Устройство", value: audio.routeName)
                     LabeledContent("Порт", value: audio.portType)
@@ -1155,14 +1180,36 @@ struct ContentView: View {
                     RoundedRectangle(cornerRadius: 14, style: .continuous)
                         .fill(
                             LinearGradient(
-                                colors: [Color.white.opacity(0.18), Color.white.opacity(0.06)],
+                                colors: [Color(red: 0.16, green: 0.10, blue: 0.26), Color(red: 0.06, green: 0.05, blue: 0.10)],
                                 startPoint: .topLeading,
                                 endPoint: .bottomTrailing
                             )
                         )
-                    Image(systemName: "music.note")
-                        .font(.system(size: 82, weight: .regular))
-                        .foregroundStyle(Color.white.opacity(0.65))
+
+                    if let appIcon = UIImage(named: "AppIcon") {
+                        Image(uiImage: appIcon)
+                            .resizable()
+                            .aspectRatio(1, contentMode: .fit)
+                    } else {
+                        VStack(spacing: 16) {
+                            Image(systemName: "waveform.circle.fill")
+                                .font(.system(size: 74, weight: .thin))
+                                .foregroundStyle(
+                                    LinearGradient(
+                                        colors: [.pink, .purple, .cyan],
+                                        startPoint: .topLeading,
+                                        endPoint: .bottomTrailing
+                                    )
+                                )
+                            Text("LOSSLESS ROUTE")
+                                .font(.caption.weight(.bold).monospaced())
+                                .foregroundStyle(.white.opacity(0.45))
+                                .tracking(3)
+                            Text("5 GHz • CoreAudio Engine")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(.green.opacity(0.65))
+                        }
+                    }
                 }
                 .aspectRatio(1, contentMode: .fit)
             }
