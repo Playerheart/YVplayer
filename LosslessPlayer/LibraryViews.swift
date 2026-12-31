@@ -615,7 +615,7 @@ struct DiagnosticsSheet: View {
         let outputVolume = Double(AVAudioSession.sharedInstance().outputVolume)
         guard outputVolume > 0.001, audio.rmsDBFS > -90 else { return 0 }
         let volumeAttenuationDB = 20.0 * log10(outputVolume)
-        let estimatedSPL = 94.0 + audio.rmsDBFS + volumeAttenuationDB
+        let estimatedSPL = 94.0 + Double(audio.rmsDBFS) + volumeAttenuationDB
         return max(0, min(120, estimatedSPL))
     }
 
