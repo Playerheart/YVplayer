@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import AVFoundation
 import ExternalAccessory
 import CoreBluetooth
 
@@ -610,34 +611,17 @@ struct DiagnosticsSheet: View {
     @ObservedObject var diagnostics: HardwareDiagnosticsManager
     @Environment(\.dismiss) private var dismiss
 
+    private var estimatedVolumeDB: Double {
+        let outputVolume = Double(AVAudioSession.sharedInstance().outputVolume)
+        guard outputVolume > 0.001, audio.rmsDBFS > -90 else { return 0 }
+        let volumeAttenuationDB = 20.0 * log10(outputVolume)
+        let estimatedSPL = 94.0 + audio.rmsDBFS + volumeAttenuationDB
+        return max(0, min(120, estimatedSPL))
+    }
+
     var body: some View {
         NavigationStack {
             List {
-                Section {
-                    HStack(spacing: 14) {
-                        if let icon = UIImage(named: "AppIcon") {
-                            Image(uiImage: icon)
-                                .resizable()
-                                .frame(width: 52, height: 52)
-                                .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
-                        } else {
-                            Image(systemName: "waveform.path.ecg")
-                                .font(.title)
-                                .foregroundStyle(.pink)
-                                .frame(width: 52, height: 52)
-                                .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 11))
-                        }
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Lossless Route Diagnostics")
-                                .font(.headline)
-                            Text("AirPods Pro 3 & iPhone Air / 5GHz Research")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .padding(.vertical, 4)
-                }
-
                 Section("AVAudioSession (выход iOS)") {
                     LabeledContent("Устройство", value: audio.routeName)
                     LabeledContent("Порт", value: audio.portType)
@@ -645,6 +629,11 @@ struct DiagnosticsSheet: View {
                     LabeledContent("Каналы", value: "\(audio.sessionChannels)")
                     LabeledContent("Буфер I/O", value: String(format: "%.2f мс", audio.ioBufferMs))
                     LabeledContent("Задержка вывода", value: String(format: "%.2f мс", audio.outputLatencyMs))
+                    LabeledContent("Громкость (расч.)") {
+                        Text(String(format: "%.1f дБ", estimatedVolumeDB))
+                            .foregroundStyle(estimatedVolumeDB > 80.0 ? Color.red : Color.primary)
+                            .monospacedDigit()
+                    }
                 }
 
                 Section("Живой PCM-перехват (AVAudioEngine tap)") {
@@ -652,60 +641,6 @@ struct DiagnosticsSheet: View {
                     LabeledContent("Поток микшера", value: String(format: "%.0f Гц / %d кан.", audio.tapSampleRate, audio.tapChannels))
                     LabeledContent("Размер буфера", value: "\(audio.tapFrameLength) фреймов")
                     LabeledContent("Пик / RMS", value: String(format: "%.1f / %.1f dBFS", audio.peakDBFS, audio.rmsDBFS))
-                }
-
-                Section("ExternalAccessory (iAP2 / MFi)") {
-                    LabeledContent("Найдено аксессуаров", value: "\(diagnostics.eaAccessories.count)")
-                    if diagnostics.eaAccessories.isEmpty {
-                        Text("Открытые MFi-аксессуары не обнаружены. AirPods не экспортируют iAP2 в ExternalAccessory.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    } else {
-                        ForEach(diagnostics.eaAccessories, id: \.connectionID) { acc in
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(acc.name.isEmpty ? "Без имени" : acc.name)
-                                    .font(.subheadline.weight(.medium))
-                                Text("Протоколы: \(acc.protocolStrings.joined(separator: ", "))")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                    }
-                    Button("Обновить EAAccessoryManager") {
-                        diagnostics.refreshExternalAccessories()
-                    }
-                }
-
-                Section("CoreBluetooth (BLE-сканер)") {
-                    LabeledContent("Статус", value: diagnostics.bluetoothStateText)
-                    Button(diagnostics.isScanningBLE ? "Остановить сканирование" : "Сканировать BLE") {
-                        if diagnostics.isScanningBLE {
-                            diagnostics.stopBLEScan()
-                        } else {
-                            diagnostics.startBLEScan()
-                        }
-                    }
-                    ForEach(diagnostics.bleDevices.prefix(15)) { dev in
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack {
-                                Text(dev.name)
-                                    .font(.subheadline.weight(.medium))
-                                Spacer()
-                                Text("\(dev.rssi) dBm")
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundStyle(.secondary)
-                            }
-                            if !dev.serviceUUIDs.isEmpty {
-                                Text("Сервисы: \(dev.serviceUUIDs.joined(separator: ", "))")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                            }
-                            Text("Mfg: \(dev.manufacturerDataHex)")
-                                .font(.caption2.monospaced())
-                                .foregroundStyle(.secondary)
-                                .lineLimit(2)
-                        }
-                    }
                 }
             }
             .navigationTitle("Диагностика")
