@@ -90,10 +90,16 @@ jobs:
               if [ "$SRC_FILE" != "$ICON_DIR/appicon.png" ]; then
                 rm -f "$SRC_FILE"
                 OLD_NAME=$(basename "$SRC_FILE")
-                OLD_NAME_ESC=$(printf '%s\n' "$OLD_NAME" \vert{} sed 's/[.[\*^$()+?{|]/\\&/g')
-                if [ -f "$ICON_DIR/Contents.json" ]; then
-                  sed -i '' "s/${OLD_NAME_ESC}/appicon.png/g" "$ICON_DIR/Contents.json"
-                fi
+                python3 - "$ICON_DIR/Contents.json" "$OLD_NAME" << 'PY'
+          import os, sys
+          path, old_name = sys.argv[1], sys.argv[2]
+          if os.path.exists(path):
+              with open(path, "r", encoding="utf-8") as f:
+                  data = f.read()
+              data = data.replace(old_name, "appicon.png")
+              with open(path, "w", encoding="utf-8") as f:
+                  f.write(data)
+          PY
               fi
             fi
           fi
