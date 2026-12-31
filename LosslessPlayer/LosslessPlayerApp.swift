@@ -99,18 +99,21 @@ final class TrackLibraryStore: ObservableObject {
             }
         }
 
+        let importedSnapshot = imported
+        let skippedCount = skipped
+
         await MainActor.run {
-            self.tracks.insert(contentsOf: imported, at: 0)
+            self.tracks.insert(contentsOf: importedSnapshot, at: 0)
             self.saveIndex()
-            if imported.isEmpty && skipped > 0 {
-                self.lastImportMessage = "Не удалось скопировать выбранные файлы (\(skipped))."
-            } else if skipped > 0 {
-                self.lastImportMessage = "Импортировано: \(imported.count), пропущено: \(skipped)."
+            if importedSnapshot.isEmpty && skippedCount > 0 {
+                self.lastImportMessage = "Не удалось скопировать выбранные файлы (\(skippedCount))."
+            } else if skippedCount > 0 {
+                self.lastImportMessage = "Импортировано: \(importedSnapshot.count), пропущено: \(skippedCount)."
             } else {
-                self.lastImportMessage = "Импортировано в песочницу: \(imported.count)."
+                self.lastImportMessage = "Импортировано в песочницу: \(importedSnapshot.count)."
             }
         }
-        return imported
+        return importedSnapshot
     }
 
     func delete(at offsets: IndexSet) {
