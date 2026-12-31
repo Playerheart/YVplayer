@@ -36,20 +36,49 @@ jobs:
 
       - name: Determine next version (1.x)
         id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          git fetch --tags --force
-          LAST_MINOR=$(git tag -l 'v1.*' '1.*' | sed -E 's/^v?1\.([0-9]+)$/\1/' \vert{} grep -E '^[0-9]+$' | sort -n | tail -n 1 || true)
-          if [ -z "$LAST_MINOR" ]; then
-            NEXT_MINOR=1
-          else
-            NEXT_MINOR=$((LAST_MINOR + 1))
-          fi
-          NEXT_VERSION="1.${NEXT_MINOR}"
-          NEXT_TAG="v${NEXT_VERSION}"
-          echo "version=${NEXT_VERSION}" >> "$GITHUB_OUTPUT"
-          echo "minor=${NEXT_MINOR}" >> "$GITHUB_OUTPUT"
-          echo "tag=${NEXT_TAG}" >> "$GITHUB_OUTPUT"
-          echo "Next version: ${NEXT_VERSION} (tag:${NEXT_TAG})"
+          git fetch --tags --force || true
+          python3 - << 'PY'
+          import os, re, subprocess
+
+          def run_cmd(cmd):
+              try:
+                  return subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL)
+              except Exception:
+                  return ""
+
+          tags = set()
+          for line in run_cmd(["git", "tag", "-l", "v1.*", "1.*"]).splitlines():
+              line = line.strip()
+              if line:
+                  tags.add(line)
+
+          for line in run_cmd(["gh", "release", "list", "--limit", "200", "--json", "tagName", "--jq", ".[].tagName"]).splitlines():
+              line = line.strip()
+              if line:
+                  tags.add(line)
+
+          minors = []
+          pat = re.compile(r"^v?1\.(\d+)$")
+          for t in tags:
+              m = pat.match(t)
+              if m:
+                  minors.append(int(m.group(1)))
+
+          next_minor = (max(minors) + 1) if minors else 1
+          next_version = f"1.{next_minor}"
+          next_tag = f"v{next_version}"
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"version={next_version}\n")
+              out.write(f"minor={next_minor}\n")
+              out.write(f"tag={next_tag}\n")
+
+          print(f"Found tags: {sorted(tags)}")
+          print(f"Next version: {next_version} (tag: {next_tag})")
+          PY
 
       - name: Verify Swift syntax & detect project
         id: detect
