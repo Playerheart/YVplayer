@@ -26,6 +26,17 @@ struct PlaybackControlIntent: LiveActivityIntent {
     }
 }
 
+struct OpenAppIntent: LiveActivityIntent {
+    static var title: LocalizedStringResource = "Открыть LosslessPlayer"
+    static var openAppWhenRun: Bool = true
+
+    init() {}
+
+    func perform() async throws -> some IntentResult {
+        return .result()
+    }
+}
+
 @main
 struct LosslessPlayerWidgetsBundle: WidgetBundle {
     var body: some Widget {
@@ -45,7 +56,7 @@ struct LosslessPlayerLiveActivity: Widget {
         } dynamicIsland: { context in
             DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
-                    Link(destination: openAppURL!) {
+                    Button(intent: OpenAppIntent()) {
                         VStack(alignment: .leading, spacing: 2) {
                             HStack(spacing: 6) {
                                 Image(systemName: context.state.isPlaying ? "waveform" : "pause.fill")
@@ -67,7 +78,9 @@ struct LosslessPlayerLiveActivity: Widget {
                                 .lineLimit(1)
                         }
                         .padding(.leading, 4)
+                        .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
                 }
 
                 DynamicIslandExpandedRegion(.trailing) {
@@ -186,20 +199,23 @@ struct LockScreenLiveActivityView: View {
     var body: some View {
         VStack(spacing: 12) {
             HStack(alignment: .center, spacing: 12) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(
-                            LinearGradient(
-                                colors: [Color.pink.opacity(0.55), Color.purple.opacity(0.45)],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
+                Button(intent: OpenAppIntent()) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(
+                                LinearGradient(
+                                    colors: [Color.pink.opacity(0.55), Color.purple.opacity(0.45)],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                )
                             )
-                        )
-                    Image(systemName: state.isPlaying ? "waveform" : "music.note")
-                        .font(.system(size: 20, weight: .bold))
-                        .foregroundStyle(.white)
+                        Image(systemName: state.isPlaying ? "waveform" : "music.note")
+                            .font(.system(size: 20, weight: .bold))
+                            .foregroundStyle(.white)
+                    }
+                    .frame(width: 44, height: 44)
                 }
-                .frame(width: 44, height: 44)
+                .buttonStyle(.plain)
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(state.title)
