@@ -126,7 +126,10 @@ struct AirPodsVisualizerView: View {
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
                     .fill(
                         LinearGradient(
-                            colors: [Color(red: 0.07, green: 0.08, blue: 0.11), Color.black],
+                            colors: [
+                                Color(red: 0.09, green: 0.09, blue: 0.11),
+                                Color(red: 0.05, green: 0.05, blue: 0.07)
+                            ],
                             startPoint: .top,
                             endPoint: .bottom
                         )
@@ -134,17 +137,25 @@ struct AirPodsVisualizerView: View {
 
                 Canvas { context, size in
                     let count = max(bands.count, 1)
-                    let spacing: CGFloat = 3
+                    let horizontalPadding: CGFloat = 20
+                    let spacing: CGFloat = 2.5
                     let totalSpacing = spacing * CGFloat(count - 1)
-                    let barWidth = max(2, (size.width - 36 - totalSpacing) / CGFloat(count))
+                    let barWidth = max(1.8, (size.width - horizontalPadding * 2 - totalSpacing) / CGFloat(count))
                     let midY = size.height / 2
-                    let maxHalfHeight = (size.height - 48) / 2
-                    let startX: CGFloat = 18
+                    let maxHalfHeight = size.height * 0.24
+
+                    let peakGradient = Gradient(stops: [
+                        .init(color: Color(red: 1.0, green: 0.84, blue: 0.22), location: 0.0),
+                        .init(color: Color(red: 0.28, green: 0.90, blue: 0.68), location: 0.24),
+                        .init(color: Color(red: 0.06, green: 0.62, blue: 1.0), location: 0.50),
+                        .init(color: Color(red: 0.28, green: 0.90, blue: 0.68), location: 0.76),
+                        .init(color: Color(red: 1.0, green: 0.84, blue: 0.22), location: 1.0)
+                    ])
 
                     for i in 0..<count {
-                        let level = CGFloat(bands[i])
-                        let halfH = max(3, level * maxHalfHeight)
-                        let x = startX + CGFloat(i) * (barWidth + spacing)
+                        let level = CGFloat(max(0, min(1, bands[i])))
+                        let halfH = max(2.2, level * maxHalfHeight)
+                        let x = horizontalPadding + CGFloat(i) * (barWidth + spacing)
                         let rect = CGRect(
                             x: x,
                             y: midY - halfH,
@@ -153,18 +164,10 @@ struct AirPodsVisualizerView: View {
                         )
                         let path = Path(roundedRect: rect, cornerRadius: barWidth / 2)
 
-                        let gradient = Gradient(colors: [
-                            Color(red: 1.0, green: 0.88, blue: 0.25),
-                            Color(red: 0.25, green: 0.92, blue: 0.65),
-                            Color(red: 0.12, green: 0.68, blue: 1.0),
-                            Color(red: 0.25, green: 0.92, blue: 0.65),
-                            Color(red: 1.0, green: 0.88, blue: 0.25)
-                        ])
-
                         context.fill(
                             path,
                             with: .linearGradient(
-                                gradient,
+                                peakGradient,
                                 startPoint: CGPoint(x: x, y: midY - maxHalfHeight),
                                 endPoint: CGPoint(x: x, y: midY + maxHalfHeight)
                             )
@@ -198,7 +201,6 @@ struct Spectrogram3DView: View {
                     let freqW = usableW - depthX
                     let maxAmpH = size.height * 0.34
 
-                    // Сетка основания
                     var gridPath = Path()
                     for g in 0...4 {
                         let t = CGFloat(g) / 4.0
@@ -209,7 +211,6 @@ struct Spectrogram3DView: View {
                     }
                     context.stroke(gridPath, with: .color(.white.opacity(0.10)), lineWidth: 0.7)
 
-                    // Рисуем срезы от дальнего к ближнему (painter's algorithm)
                     for r in 0..<rows {
                         let rowData = history[r]
                         let depthT = CGFloat(rows - 1 - r) / CGFloat(max(rows - 1, 1))
@@ -314,7 +315,6 @@ struct ContentView: View {
                 artworkCard
                     .padding(.horizontal, 28)
 
-                // Компактные точки-индикаторы режима
                 HStack(spacing: 6) {
                     ForEach(ArtworkVisualMode.allCases, id: \.rawValue) { mode in
                         Circle()
