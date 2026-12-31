@@ -63,6 +63,7 @@ final class TrackLibraryStore: ObservableObject {
     func importTracks(from urls: [URL]) async -> [TrackItem] {
         var imported: [TrackItem] = []
         var skipped = 0
+        var lastErrorText: String?
 
         for url in urls {
             let accessing = url.startAccessingSecurityScopedResource()
@@ -74,7 +75,7 @@ final class TrackLibraryStore: ObservableObject {
 
             let targetURL = uniqueDestinationURL(for: url.lastPathComponent)
             do {
-                try fm.copyItem(at: url, to: targetURL)
+                try coordinatedCopy(from: url, to: targetURL)
                 let attrs = try? fm.attributesOfItem(atPath: targetURL.path)
                 let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
 
@@ -96,19 +97,31 @@ final class TrackLibraryStore: ObservableObject {
                 imported.append(item)
             } catch {
                 skipped += 1
+                lastErrorText = "\(url.lastPathComponent): \(error.localizedDescription)"
             }
         }
 
         let importedSnapshot = imported
         let skippedCount = skipped
+        let errorSnapshot = lastErrorText
 
         await MainActor.run {
-            self.tracks.insert(contentsOf: importedSnapshot, at: 0)
-            self.saveIndex()
+            if !importedSnapshot.isEmpty {
+                self.tracks.insert(contentsOf: importedSnapshot, at: 0)
+                self.saveIndex()
+            }
             if importedSnapshot.isEmpty && skippedCount > 0 {
-                self.lastImportMessage = "Не удалось скопировать выбранные файлы (\(skippedCount))."
+                if let err = errorSnapshot {
+                    self.lastImportMessage = "Ошибка импорта (\(skippedCount)): \(err)"
+                } else {
+                    self.lastImportMessage = "Не удалось скопировать выбранные файлы (\(skippedCount))."
+                }
             } else if skippedCount > 0 {
-                self.lastImportMessage = "Импортировано: \(importedSnapshot.count), пропущено: \(skippedCount)."
+                if let err = errorSnapshot {
+                    self.lastImportMessage = "Импортировано: \(importedSnapshot.count), пропущено: \(skippedCount). \(err)"
+                } else {
+                    self.lastImportMessage = "Импортировано: \(importedSnapshot.count), пропущено: \(skippedCount)."
+                }
             } else {
                 self.lastImportMessage = "Импортировано в песочницу: \(importedSnapshot.count)."
             }
@@ -124,6 +137,35 @@ final class TrackLibraryStore: ObservableObject {
         }
         tracks.remove(atOffsets: offsets)
         saveIndex()
+    }
+
+    private func coordinatedCopy(from sourceURL: URL, to destinationURL: URL) throws {
+        var coordinationError: NSError?
+        var copyError: Error?
+
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        coordinator.coordinate(readingItemAt: sourceURL, options: [.withoutChanges], error: &coordinationError) { readableURL in
+            do {
+                if fm.fileExists(atPath: destinationURL.path) {
+                    try fm.removeItem(at: destinationURL)
+                }
+                do {
+                    try fm.copyItem(at: readableURL, to: destinationURL)
+                } catch {
+                    let data = try Data(contentsOf: readableURL)
+                    try data.write(to: destinationURL, options: .atomic)
+                }
+            } catch {
+                copyError = error
+            }
+        }
+
+        if let coordinationError {
+            throw coordinationError
+        }
+        if let copyError {
+            throw copyError
+        }
     }
 
     private func uniqueDestinationURL(for originalName: String) -> URL {
@@ -1093,6 +1135,16 @@ struct ContentView: View {
     @State private var isDraggingSlider = false
     @State private var dragValue: TimeInterval = 0
 
+    private var importContentTypes: [UTType] {
+        var types: [UTType] = [.audio]
+        for ext in ["flac", "m4a", "wav", "alac", "mp3", "aiff"] {
+            if let type = UTType(filenameExtension: ext) {
+                types.append(type)
+            }
+        }
+        return types
+    }
+
     var body: some View {
         ZStack {
             AmbientBackgroundView(artwork: audio.artwork)
@@ -1128,10 +1180,12 @@ struct ContentView: View {
         }
         .fileImporter(
             isPresented: $showImporter,
-            allowedContentTypes: [.audio],
+            allowedContentTypes: importContentTypes,
             allowsMultipleSelection: true
         ) { result in
-            if case .success(let urls) = result, !urls.isEmpty {
+            switch result {
+            case .success(let urls):
+                guard !urls.isEmpty else { return }
                 Task {
                     let added = await library.importTracks(from: urls)
                     if audio.currentTrack == nil, let first = added.first {
@@ -1140,6 +1194,8 @@ struct ContentView: View {
                         }
                     }
                 }
+            case .failure(let error):
+                library.lastImportMessage = "Ошибка выбора файла: \(error.localizedDescription)"
             }
         }
         .sheet(isPresented: $showLibrarySheet) {
@@ -1241,6 +1297,11 @@ struct ContentView: View {
                         .font(.caption)
                         .foregroundStyle(.red.opacity(0.95))
                         .lineLimit(2)
+                } else if let importMessage = library.lastImportMessage {
+                    Text(importMessage)
+                        .font(.caption)
+                        .foregroundStyle(importMessage.contains("Ошибка") ? Color.red.opacity(0.95) : Color.white.opacity(0.75))
+                        .lineLimit(3)
                 }
             }
 
