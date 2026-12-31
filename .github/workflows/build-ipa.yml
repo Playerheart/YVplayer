@@ -1,0 +1,223 @@
+name: Build LosslessPlayer IPA
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+
+    env:
+      PROJECT_NAME: LosslessPlayer
+      SCHEME_NAME: LosslessPlayer
+      BUILD_DIR: build
+      LOG_FILE: build/xcodebuild.log
+      ERROR_REPORT: build/error_report.txt
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select Xcode
+        run: |
+          echo "Available Xcode installations:"
+          ls -d /Applications/Xcode*.app || true
+          xcodebuild -version
+
+      - name: Prepare build directory
+        run: |
+          rm -rf "$BUILD_DIR"
+          mkdir -p "$BUILD_DIR"
+
+      - name: Verify Swift syntax & detect project
+        id: detect
+        run: |
+          set -o pipefail
+          if ls *.xcworkspace >/dev/null 2>&1; then
+            WS=$(ls -d *.xcworkspace | head -n 1)
+            echo "mode=workspace" >> "$GITHUB_OUTPUT"
+            echo "path=$WS" >> "$GITHUB_OUTPUT"
+          elif ls *.xcodeproj >/dev/null 2>&1; then
+            PROJ=$(ls -d *.xcodeproj | head -n 1)
+            echo "mode=project" >> "$GITHUB_OUTPUT"
+            echo "path=$PROJ" >> "$GITHUB_OUTPUT"
+          elif [ -f project.yml ]; then
+            if ! command -v xcodegen >/dev/null 2>&1; then
+              brew install xcodegen
+            fi
+            xcodegen generate --spec project.yml
+            PROJ=$(ls -d *.xcodeproj | head -n 1)
+            echo "mode=project" >> "$GITHUB_OUTPUT"
+            echo "path=$PROJ" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::Не найден .xcworkspace, .xcodeproj или project.yml"
+            exit 1
+          fi
+
+      - name: List source files
+        run: |
+          find . -maxdepth 4 \( -name "*.swift" -o -name "*.plist" -o -name "*.entitlements" \) | sort
+
+      - name: Build unsigned archive
+        id: xcodebuild
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          MODE="${{ steps.detect.outputs.mode }}"
+          PATH_ARG="${{ steps.detect.outputs.path }}"
+
+          if [ "$MODE" = "workspace" ]; then
+            TARGET_FLAG="-workspace $PATH_ARG"
+          else
+            TARGET_FLAG="-project $PATH_ARG"
+          fi
+
+          xcodebuild \
+            $TARGET_FLAG \
+            -scheme "$SCHEME_NAME" \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$BUILD_DIR/DerivedData" \
+            -archivePath "$BUILD_DIR/$PROJECT_NAME.xcarchive" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES \
+            archive 2>&1 | tee "$LOG_FILE"
+
+      - name: Parse and report build errors with filenames
+        if: always()
+        run: |
+          python3 - << 'PY'
+          import os
+          import re
+          import sys
+
+          log_path = os.environ.get("LOG_FILE", "build/xcodebuild.log")
+          report_path = os.environ.get("ERROR_REPORT", "build/error_report.txt")
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+
+          if not os.path.exists(log_path):
+              print("::error::Лог сборки не найден:", log_path)
+              sys.exit(0)
+
+          with open(log_path, "r", encoding="utf-8", errors="replace") as f:
+              lines = f.readlines()
+
+          loc_re = re.compile(r"^(/[^:\n]+):(\d+):(\d+):\s+(error|warning|fatal error):\s+(.*)$")
+          loc_simple_re = re.compile(r"^([^:\n]+\.(?:swift|m|mm|h|c|cpp|plist|entitlements|yml|yaml|xcconfig)):(\d+):(?:\d+:)?\s*(error|warning|fatal error):\s*(.*)$")
+          generic_err_re = re.compile(r"^(?:ld:|clang:|swiftc:|xcodebuild:|Command\s+.*failed|Undefined symbols|error:)\s*(.*)$", re.IGNORECASE)
+
+          errors = []
+          warnings = []
+          seen = set()
+
+          for raw in lines:
+              line = raw.rstrip("\n")
+
+              m = loc_re.match(line) or loc_simple_re.match(line)
+              if m:
+                  file_path, line_num = m.group(1), m.group(2)
+                  if len(m.groups()) == 5:
+                      col_num, level, message = m.group(3), m.group(4), m.group(5)
+                  else:
+                      col_num, level, message = "1", m.group(3), m.group(4)
+
+                  rel_file = os.path.relpath(file_path, os.getcwd()) if file_path.startswith(os.getcwd()) else file_path
+                  key = (level, rel_file, line_num, message)
+                  if key in seen:
+                      continue
+                  seen.add(key)
+
+                  entry = (rel_file, line_num, col_num, message)
+                  if "error" in level.lower():
+                      errors.append(entry)
+                      print(f"::error file={rel_file},line={line_num},col={col_num}::{message}")
+                  else:
+                      warnings.append(entry)
+                      print(f"::warning file={rel_file},line={line_num},col={col_num}::{message}")
+                  continue
+
+              g = generic_err_re.match(line)
+              if g:
+                  key = ("generic", "", "", line)
+                  if key in seen:
+                      continue
+                  seen.add(key)
+                  errors.append(("build", "-", "-", line))
+                  print(f"::error::{line}")
+
+          with open(report_path, "w", encoding="utf-8") as out:
+              out.write(f"Errors: {len(errors)}\n")
+              out.write(f"Warnings: {len(warnings)}\n\n")
+              if errors:
+                  out.write("=== ERRORS ===\n")
+                  for fpath, lnum, cnum, msg in errors:
+                      out.write(f"[{fpath}:{lnum}:{cnum}] {msg}\n")
+              if warnings:
+                  out.write("\n=== WARNINGS ===\n")
+                  for fpath, lnum, cnum, msg in warnings:
+                      out.write(f"[{fpath}:{lnum}:{cnum}] {msg}\n")
+
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as s:
+                  s.write("## Отчёт сборки\n\n")
+                  s.write(f"- Ошибок: **{len(errors)}**\n")
+                  s.write(f"- Предупреждений: **{len(warnings)}**\n\n")
+                  if errors:
+                      s.write("### Найденные ошибки\n```text\n")
+                      for fpath, lnum, cnum, msg in errors:
+                          s.write(f"{fpath}:{lnum}:{cnum} -> {msg}\n")
+                      s.write("```\n")
+                  if warnings:
+                      s.write("### Предупреждения\n```text\n")
+                      for fpath, lnum, cnum, msg in warnings[:50]:
+                          s.write(f"{fpath}:{lnum}:{cnum} -> {msg}\n")
+                      s.write("```\n")
+
+          print(f"Parsed {len(errors)} error(s) and {len(warnings)} warning(s).")
+          PY
+
+      - name: Fail if archive step failed
+        if: steps.xcodebuild.outcome == 'failure'
+        run: |
+          cat "$ERROR_REPORT" || true
+          exit 1
+
+      - name: Package unsigned IPA
+        run: |
+          APP_PATH="$BUILD_DIR/$PROJECT_NAME.xcarchive/Products/Applications/$PROJECT_NAME.app"
+          if [ ! -d "$APP_PATH" ]; then
+            APP_PATH=$(find "$BUILD_DIR/$PROJECT_NAME.xcarchive/Products/Applications" -maxdepth 1 -name "*.app" | head -n 1)
+          fi
+          if [ -z "$APP_PATH" ] || [ ! -d "$APP_PATH" ]; then
+            echo "::error::Не найден .app внутри архива"
+            exit 1
+          fi
+          rm -rf Payload "$BUILD_DIR/$PROJECT_NAME.ipa"
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+          zip -qry "$BUILD_DIR/$PROJECT_NAME.ipa" Payload
+          rm -rf Payload
+          ls -lh "$BUILD_DIR/$PROJECT_NAME.ipa"
+
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.PROJECT_NAME }}-unsigned-ipa
+          path: ${{ env.BUILD_DIR }}/${{ env.PROJECT_NAME }}.ipa
+          if-no-files-found: error
+
+      - name: Upload build logs and error report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.PROJECT_NAME }}-build-logs
+          path: |
+            ${{ env.LOG_FILE }}
+            ${{ env.ERROR_REPORT }}
+          if-no-files-found: warn
