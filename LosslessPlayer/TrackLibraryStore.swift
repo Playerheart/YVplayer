@@ -161,6 +161,26 @@ final class TrackLibraryStore: ObservableObject {
         savePlaylists()
     }
 
+    private func collectAudioURLs(in directory: URL) -> [URL] {
+        var foundURLs: [URL] = []
+        guard let enumerator = fm.enumerator(
+            at: directory,
+            includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return foundURLs
+        }
+        for case let url as URL in enumerator {
+            let values = try? url.resourceValues(forKeys: [.isRegularFileKey])
+            guard values?.isRegularFile == true else { continue }
+            let ext = url.pathExtension.lowercased()
+            if supportedExtensions.contains(ext) {
+                foundURLs.append(url)
+            }
+        }
+        return foundURLs
+    }
+
     func rescanSandbox(silent: Bool = false) async {
         await MainActor.run {
             self.isRefreshing = true
@@ -174,22 +194,7 @@ final class TrackLibraryStore: ObservableObject {
         }
 
         let basePath = tracksDirectory.standardizedFileURL.path
-        var foundURLs: [URL] = []
-
-        if let enumerator = fm.enumerator(
-            at: tracksDirectory,
-            includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey],
-            options: [.skipsHiddenFiles]
-        ) {
-            for case let url as URL in enumerator {
-                let values = try? url.resourceValues(forKeys: [.isRegularFileKey])
-                guard values?.isRegularFile == true else { continue }
-                let ext = url.pathExtension.lowercased()
-                if supportedExtensions.contains(ext) {
-                    foundURLs.append(url)
-                }
-            }
-        }
+        let foundURLs = collectAudioURLs(in: tracksDirectory)
 
         var updatedTracks: [TrackItem] = []
         var addedCount = 0
