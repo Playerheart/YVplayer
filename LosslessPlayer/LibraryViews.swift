@@ -30,23 +30,21 @@ struct LibrarySheet: View {
                         .padding(.vertical, 8)
                 }
 
-                TabView(selection: $selectedSection) {
-                    tracksPage
-                        .tag(LibrarySection.tracks)
-
-                    artistsPage
-                        .tag(LibrarySection.artists)
-
-                    albumsPage
-                        .tag(LibrarySection.albums)
-
-                    foldersPage
-                        .tag(LibrarySection.folders)
-
-                    playlistsPage
-                        .tag(LibrarySection.playlists)
+                Group {
+                    switch selectedSection {
+                    case .tracks:
+                        tracksPage
+                    case .artists:
+                        artistsPage
+                    case .albums:
+                        albumsPage
+                    case .folders:
+                        foldersPage
+                    case .playlists:
+                        playlistsPage
+                    }
                 }
-                .tabViewStyle(.page(indexDisplayMode: .never))
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             .navigationTitle("Медиатека")
             .navigationBarTitleDisplayMode(.inline)
@@ -312,7 +310,7 @@ struct LibrarySheet: View {
                         Button(role: .destructive) {
                             library.deletePlaylist(playlist)
                         } label: {
-                            Label("Удалить", systemImage: "trash")
+                            Image(systemName: "trash")
                         }
                     }
                 }
@@ -422,7 +420,6 @@ struct PlaylistDetailView: View {
                             track: track,
                             isCurrent: audio.currentTrack?.id == track.id,
                             isFavorite: library.isFavorite(track),
-                            deleteLabel: "Убрать",
                             onPlay: {
                                 audio.playTrack(track, in: playlistTracks, contextTitle: currentPlaylist.name)
                                 onTrackSelected()
@@ -474,7 +471,6 @@ struct TrackRowView: View {
     let track: TrackItem
     let isCurrent: Bool
     let isFavorite: Bool
-    var deleteLabel: String = "Удалить"
     let onPlay: () -> Void
     let onPlayNext: () -> Void
     let onAddToPlaylist: () -> Void
@@ -507,24 +503,18 @@ struct TrackRowView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .swipeActions(edge: .leading, allowsFullSwipe: true) {
-            Button(action: onPlayNext) {
-                Label("Следующим", systemImage: "text.insert")
-            }
-            .tint(.indigo)
-        }
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
             Button(role: .destructive, action: onDelete) {
-                Label(deleteLabel, systemImage: "trash")
+                Image(systemName: "trash")
             }
-            Button(action: onAddToPlaylist) {
-                Label("В плейлист", systemImage: "plus.square.on.square")
-            }
-            .tint(.pink)
             Button(action: onPlayNext) {
-                Label("Следующим", systemImage: "text.insert")
+                Image(systemName: "text.line.first.and.arrowtriangle.forward")
             }
             .tint(.indigo)
+            Button(action: onAddToPlaylist) {
+                Image(systemName: "plus")
+            }
+            .tint(.pink)
         }
     }
 
