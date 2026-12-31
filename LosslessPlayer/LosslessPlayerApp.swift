@@ -117,6 +117,162 @@ struct AmbientBackgroundView: View {
     }
 }
 
+struct AirPodsVisualizerView: View {
+    let bands: [Float]
+
+    var body: some View {
+        GeometryReader { geo in
+            ZStack {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [Color(red: 0.07, green: 0.08, blue: 0.11), Color.black],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+
+                Canvas { context, size in
+                    let count = max(bands.count, 1)
+                    let spacing: CGFloat = 3
+                    let totalSpacing = spacing * CGFloat(count - 1)
+                    let barWidth = max(2, (size.width - 36 - totalSpacing) / CGFloat(count))
+                    let midY = size.height / 2
+                    let maxHalfHeight = (size.height - 48) / 2
+                    let startX: CGFloat = 18
+
+                    for i in 0..<count {
+                        let level = CGFloat(bands[i])
+                        let halfH = max(3, level * maxHalfHeight)
+                        let x = startX + CGFloat(i) * (barWidth + spacing)
+                        let rect = CGRect(
+                            x: x,
+                            y: midY - halfH,
+                            width: barWidth,
+                            height: halfH * 2
+                        )
+                        let path = Path(roundedRect: rect, cornerRadius: barWidth / 2)
+
+                        let gradient = Gradient(colors: [
+                            Color(red: 1.0, green: 0.88, blue: 0.25),
+                            Color(red: 0.25, green: 0.92, blue: 0.65),
+                            Color(red: 0.12, green: 0.68, blue: 1.0),
+                            Color(red: 0.25, green: 0.92, blue: 0.65),
+                            Color(red: 1.0, green: 0.88, blue: 0.25)
+                        ])
+
+                        context.fill(
+                            path,
+                            with: .linearGradient(
+                                gradient,
+                                startPoint: CGPoint(x: x, y: midY - maxHalfHeight),
+                                endPoint: CGPoint(x: x, y: midY + maxHalfHeight)
+                            )
+                        )
+                    }
+                }
+            }
+            .frame(width: geo.size.width, height: geo.size.height)
+        }
+        .aspectRatio(1, contentMode: .fit)
+    }
+}
+
+struct Spectrogram3DView: View {
+    let history: [[Float]]
+
+    var body: some View {
+        GeometryReader { geo in
+            ZStack {
+                Color.black
+
+                Canvas { context, size in
+                    let rows = history.count
+                    guard rows > 1, let cols = history.first?.count, cols > 1 else { return }
+
+                    let padX: CGFloat = 16
+                    let usableW = size.width - padX * 2
+                    let baseY = size.height * 0.86
+                    let depthX = usableW * 0.28
+                    let depthY = size.height * 0.44
+                    let freqW = usableW - depthX
+                    let maxAmpH = size.height * 0.34
+
+                    // Сетка основания
+                    var gridPath = Path()
+                    for g in 0...4 {
+                        let t = CGFloat(g) / 4.0
+                        let x0 = padX + depthX * t
+                        let y0 = baseY - depthY * t
+                        gridPath.move(to: CGPoint(x: x0, y: y0))
+                        gridPath.addLine(to: CGPoint(x: x0 + freqW, y: y0))
+                    }
+                    context.stroke(gridPath, with: .color(.white.opacity(0.10)), lineWidth: 0.7)
+
+                    // Рисуем срезы от дальнего к ближнему (painter's algorithm)
+                    for r in 0..<rows {
+                        let rowData = history[r]
+                        let depthT = CGFloat(rows - 1 - r) / CGFloat(max(rows - 1, 1))
+                        let originX = padX + depthX * depthT
+                        let originY = baseY - depthY * depthT
+
+                        var fillPath = Path()
+                        var strokePath = Path()
+                        var maxRowAmp: Float = 0
+
+                        fillPath.move(to: CGPoint(x: originX, y: originY))
+
+                        for c in 0..<cols {
+                            let amp = rowData[c]
+                            if amp > maxRowAmp { maxRowAmp = amp }
+                            let u = CGFloat(c) / CGFloat(cols - 1)
+                            let x = originX + freqW * u
+                            let y = originY - CGFloat(amp) * maxAmpH
+                            let pt = CGPoint(x: x, y: y)
+
+                            fillPath.addLine(to: pt)
+                            if c == 0 {
+                                strokePath.move(to: pt)
+                            } else {
+                                strokePath.addLine(to: pt)
+                            }
+                        }
+
+                        fillPath.addLine(to: CGPoint(x: originX + freqW, y: originY))
+                        fillPath.closeSubpath()
+
+                        let fade = 0.25 + 0.75 * (1.0 - Double(depthT))
+                        context.fill(fillPath, with: .color(Color.black.opacity(0.55)))
+
+                        let lineColor = thermalColor(for: maxRowAmp).opacity(fade)
+                        context.stroke(strokePath, with: .color(lineColor), lineWidth: r == rows - 1 ? 1.8 : 1.1)
+                    }
+                }
+            }
+            .frame(width: geo.size.width, height: geo.size.height)
+        }
+        .aspectRatio(1, contentMode: .fit)
+    }
+
+    private func thermalColor(for value: Float) -> Color {
+        let v = max(0, min(1, Double(value)))
+        switch v {
+        case 0..<0.28:
+            let t = v / 0.28
+            return Color(red: 0.05, green: 0.25 + 0.65 * t, blue: 0.95)
+        case 0.28..<0.56:
+            let t = (v - 0.28) / 0.28
+            return Color(red: 0.1 * t, green: 0.92, blue: 0.95 - 0.75 * t)
+        case 0.56..<0.80:
+            let t = (v - 0.56) / 0.24
+            return Color(red: 0.1 + 0.9 * t, green: 0.92, blue: 0.15)
+        default:
+            let t = (v - 0.80) / 0.20
+            return Color(red: 1.0, green: 0.85 - 0.68 * t, blue: 0.12)
+        }
+    }
+}
+
 struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var library = TrackLibraryStore()
@@ -130,6 +286,7 @@ struct ContentView: View {
     @State private var trackForPlaylist: TrackItem?
     @State private var isDraggingSlider = false
     @State private var dragValue: TimeInterval = 0
+    @State private var visualMode: ArtworkVisualMode = .artwork
 
     private let enableArtworkGradient = false
 
@@ -153,10 +310,26 @@ struct ContentView: View {
 
             Spacer(minLength: 8)
 
-            artworkCard
-                .padding(.horizontal, 28)
+            VStack(spacing: 12) {
+                artworkCard
+                    .padding(.horizontal, 28)
 
-            Spacer(minLength: 24)
+                // Компактные точки-индикаторы режима
+                HStack(spacing: 6) {
+                    ForEach(ArtworkVisualMode.allCases, id: \.rawValue) { mode in
+                        Circle()
+                            .fill(visualMode == mode ? Color.white.opacity(0.85) : Color.white.opacity(0.25))
+                            .frame(width: 6, height: 6)
+                            .onTapGesture {
+                                withAnimation(.easeInOut(duration: 0.25)) {
+                                    visualMode = mode
+                                }
+                            }
+                    }
+                }
+            }
+
+            Spacer(minLength: 18)
 
             VStack(spacing: 22) {
                 trackHeader
@@ -181,6 +354,10 @@ struct ContentView: View {
                 library.fileURL(for: track)
             }
             audio.syncQueue(with: library.tracks)
+            audio.setVisualMode(visualMode)
+        }
+        .onChange(of: visualMode) { _, newMode in
+            audio.setVisualMode(newMode)
         }
         .onChange(of: library.tracks) { _, updatedTracks in
             audio.syncQueue(with: updatedTracks)
@@ -239,6 +416,37 @@ struct ContentView: View {
 
     private var artworkCard: some View {
         Group {
+            switch visualMode {
+            case .artwork:
+                staticArtworkView
+            case .airpodsVisualizer:
+                AirPodsVisualizerView(bands: audio.spectrumBands)
+            case .spectrogram3D:
+                Spectrogram3DView(history: audio.spectrogramHistory)
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .shadow(color: .black.opacity(audio.isPlaying ? 0.50 : 0.25), radius: audio.isPlaying ? 26 : 12, y: 12)
+        .scaleEffect(audio.isPlaying ? 1.0 : 0.86)
+        .animation(.spring(response: 0.42, dampingFraction: 0.72), value: audio.isPlaying)
+        .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .gesture(
+            DragGesture(minimumDistance: 24)
+                .onEnded { value in
+                    guard abs(value.translation.width) > abs(value.translation.height) else { return }
+                    withAnimation(.easeInOut(duration: 0.25)) {
+                        if value.translation.width < -24 {
+                            visualMode = visualMode.next()
+                        } else if value.translation.width > 24 {
+                            visualMode = visualMode.previous()
+                        }
+                    }
+                }
+        )
+    }
+
+    private var staticArtworkView: some View {
+        Group {
             if let artwork = audio.artwork {
                 Image(uiImage: artwork)
                     .resizable()
@@ -279,10 +487,6 @@ struct ContentView: View {
                 .aspectRatio(1, contentMode: .fit)
             }
         }
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .shadow(color: .black.opacity(audio.isPlaying ? 0.50 : 0.25), radius: audio.isPlaying ? 26 : 12, y: 12)
-        .scaleEffect(audio.isPlaying ? 1.0 : 0.86)
-        .animation(.spring(response: 0.42, dampingFraction: 0.72), value: audio.isPlaying)
     }
 
     private var trackHeader: some View {
