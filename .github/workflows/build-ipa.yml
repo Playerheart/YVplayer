@@ -273,6 +273,21 @@ jobs:
           path: ${{ env.BUILD_DIR }}/${{ env.PROJECT_NAME }}-${{ steps.version.outputs.version }}.ipa
           if-no-files-found: error
 
+      - name: Print Xcode build errors
+        if: always()
+        run: |
+          echo "=== XCODE ERROR REPORT ==="
+          if [ -s "$ERROR_REPORT" ]; then
+            cat "$ERROR_REPORT"
+          else
+            echo "error_report.txt отсутствует или пуст."
+          fi
+          if [ -f "$LOG_FILE" ]; then
+            echo ""
+            echo "=== XCODE LOG ERRORS ==="
+            grep -nE "error:|fatal error:|BUILD FAILED|Command .* failed|Undefined symbols" "$LOG_FILE" || echo "Ошибок в xcodebuild.log не найдено."
+          fi
+
       - name: Upload build logs and error report
         if: always()
         uses: actions/upload-artifact@v4
