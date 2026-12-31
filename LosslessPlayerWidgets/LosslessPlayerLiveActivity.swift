@@ -34,35 +34,40 @@ struct LosslessPlayerWidgetsBundle: WidgetBundle {
 }
 
 struct LosslessPlayerLiveActivity: Widget {
+    private let openAppURL = URL(string: "losslessplayer://nowplaying")
+
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: PlaybackActivityAttributes.self) { context in
             LockScreenLiveActivityView(state: context.state)
+                .widgetURL(openAppURL)
                 .activityBackgroundTint(Color.black.opacity(0.86))
                 .activitySystemActionForegroundColor(.white)
         } dynamicIsland: { context in
             DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 6) {
-                            Image(systemName: context.state.isPlaying ? "waveform" : "pause.fill")
-                                .font(.caption.weight(.bold))
-                                .foregroundStyle(.pink)
-                            Text(context.state.formatBadge)
-                                .font(.caption2.weight(.bold))
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Color.white.opacity(0.16), in: RoundedRectangle(cornerRadius: 4))
+                    Link(destination: openAppURL!) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Image(systemName: context.state.isPlaying ? "waveform" : "pause.fill")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(.pink)
+                                Text(context.state.formatBadge)
+                                    .font(.caption2.weight(.bold))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color.white.opacity(0.16), in: RoundedRectangle(cornerRadius: 4))
+                            }
+                            Text(context.state.title)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .lineLimit(1)
+                            Text(context.state.artist)
+                                .font(.caption2)
+                                .foregroundStyle(Color.white.opacity(0.68))
+                                .lineLimit(1)
                         }
-                        Text(context.state.title)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .lineLimit(1)
-                        Text(context.state.artist)
-                            .font(.caption2)
-                            .foregroundStyle(Color.white.opacity(0.68))
-                            .lineLimit(1)
+                        .padding(.leading, 4)
                     }
-                    .padding(.leading, 4)
                 }
 
                 DynamicIslandExpandedRegion(.trailing) {
@@ -154,6 +159,7 @@ struct LosslessPlayerLiveActivity: Widget {
                 Image(systemName: context.state.isPlaying ? "waveform" : "music.note")
                     .foregroundStyle(.pink)
             }
+            .widgetURL(openAppURL)
         }
     }
 
