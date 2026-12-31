@@ -80,6 +80,24 @@ jobs:
         run: |
           find . -maxdepth 4 \( -name "*.swift" -o -name "*.plist" -o -name "*.entitlements" \) | sort
 
+      - name: Convert AppIcon to 1024x1024 PNG
+        run: |
+          ICON_DIR="LosslessPlayer/Assets.xcassets/AppIcon.appiconset"
+          if [ -d "$ICON_DIR" ]; then
+            SRC_FILE=$(find "$ICON_DIR" -maxdepth 1 \( -iname "*.jpeg" -o -iname "*.jpg" -o -iname "*.png" \) | head -n 1)
+            if [ -n "$SRC_FILE" ]; then
+              sips -z 1024 1024 -s format png "$SRC_FILE" --out "$ICON_DIR/appicon.png"
+              if [ "$SRC_FILE" != "$ICON_DIR/appicon.png" ]; then
+                rm -f "$SRC_FILE"
+                OLD_NAME=$(basename "$SRC_FILE")
+                OLD_NAME_ESC=$(printf '%s\n' "$OLD_NAME" \vert{} sed 's/[.[\*^$()+?{|]/\\&/g')
+                if [ -f "$ICON_DIR/Contents.json" ]; then
+                  sed -i '' "s/${OLD_NAME_ESC}/appicon.png/g" "$ICON_DIR/Contents.json"
+                fi
+              fi
+            fi
+          fi
+
       - name: Build unsigned archive
         id: xcodebuild
         continue-on-error: true
