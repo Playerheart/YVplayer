@@ -85,29 +85,34 @@ struct AmbientBackgroundView: View {
     let artwork: UIImage?
 
     var body: some View {
-        ZStack {
-            if let artwork {
-                Image(uiImage: artwork)
-                    .resizable()
-                    .scaledToFill()
-                    .ignoresSafeArea()
-                    .blur(radius: 75)
-                    .scaleEffect(1.3)
-                    .overlay(Color.black.opacity(0.40))
-            } else {
-                LinearGradient(
-                    colors: [
-                        Color(red: 0.22, green: 0.12, blue: 0.30),
-                        Color(red: 0.08, green: 0.08, blue: 0.13),
-                        Color.black
-                    ],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
-                .ignoresSafeArea()
+        GeometryReader { geo in
+            ZStack {
+                if let artwork {
+                    Image(uiImage: artwork)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: geo.size.width, height: geo.size.height)
+                        .clipped()
+                        .blur(radius: 75)
+                        .scaleEffect(1.3)
+                        .overlay(Color.black.opacity(0.40))
+                } else {
+                    LinearGradient(
+                        colors: [
+                            Color(red: 0.22, green: 0.12, blue: 0.30),
+                            Color(red: 0.08, green: 0.08, blue: 0.13),
+                            Color.black
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                }
             }
+            .frame(width: geo.size.width, height: geo.size.height)
+            .clipped()
+            .animation(.easeInOut(duration: 0.45), value: artwork)
         }
-        .animation(.easeInOut(duration: 0.45), value: artwork)
+        .ignoresSafeArea()
     }
 }
 
@@ -136,34 +141,35 @@ struct ContentView: View {
     }
 
     var body: some View {
-        ZStack {
-            AmbientBackgroundView(artwork: audio.artwork)
+        VStack(spacing: 0) {
+            Capsule()
+                .fill(Color.white.opacity(0.32))
+                .frame(width: 38, height: 5)
+                .padding(.top, 10)
+                .padding(.bottom, 18)
 
-            VStack(spacing: 0) {
-                Capsule()
-                    .fill(Color.white.opacity(0.32))
-                    .frame(width: 38, height: 5)
-                    .padding(.top, 10)
-                    .padding(.bottom, 18)
+            Spacer(minLength: 8)
 
-                Spacer(minLength: 8)
-
-                artworkCard
-                    .padding(.horizontal, 28)
-
-                Spacer(minLength: 24)
-
-                VStack(spacing: 22) {
-                    trackHeader
-                    progressSection
-                    transportControls
-                    volumeSection
-                    bottomBar
-                }
+            artworkCard
                 .padding(.horizontal, 28)
-                .padding(.bottom, 22)
+
+            Spacer(minLength: 24)
+
+            VStack(spacing: 22) {
+                trackHeader
+                progressSection
+                transportControls
+                volumeSection
+                bottomBar
             }
+            .padding(.horizontal, 28)
+            .padding(.bottom, 22)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background {
+            AmbientBackgroundView(artwork: audio.artwork)
+        }
+        .clipped()
         .onAppear {
             audio.resolveTrackURL = { track in
                 library.fileURL(for: track)
