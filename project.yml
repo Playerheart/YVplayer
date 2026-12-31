@@ -26,8 +26,6 @@ targets:
     sources:
       - path: LosslessPlayer
       - path: Shared
-    info:
-      path: LosslessPlayer/Info.plist
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.local.losslessplayer.app
@@ -35,5 +33,6 @@ targets:
         TARGETED_DEVICE_FAMILY: "1"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         GENERATE_INFOPLIST_FILE: "NO"
+        INFOPLIST_FILE: LosslessPlayer/Info.plist
     scheme:
       testTargets: []
