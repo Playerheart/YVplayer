@@ -1,0 +1,117 @@
+import Foundation
+
+struct ExtensionRegistry: Codable, Equatable {
+    let version: Int
+    let updatedAt: String
+    let extensions: [RegistryExtension]
+
+    enum CodingKeys: String, CodingKey {
+        case version
+        case updatedAt = "updated_at"
+        case extensions
+    }
+}
+
+struct RegistryExtension: Identifiable, Codable, Equatable, Hashable {
+    let id: String
+    let name: String
+    let displayName: String
+    let version: String
+    let description: String
+    let downloadURL: String
+    let sha256: String
+    let iconURL: String?
+    let runtime: String?
+    let category: String
+    let tags: [String]
+    let downloads: Int
+    let updatedAt: String
+    let minAppVersion: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case name
+        case displayName = "display_name"
+        case version
+        case description
+        case downloadURL = "download_url"
+        case sha256
+        case iconURL = "icon_url"
+        case runtime
+        case category
+        case tags
+        case downloads
+        case updatedAt = "updated_at"
+        case minAppVersion = "min_app_version"
+    }
+
+    var isPythonRuntime: Bool {
+        runtime?.lowercased() == "python"
+    }
+
+    var isSupportedOniOS: Bool {
+        !isPythonRuntime
+    }
+
+    var supportsDownload: Bool {
+        category.lowercased() == "download" || tags.contains { $0.lowercased() == "download" }
+    }
+}
+
+struct InstalledExtension: Identifiable, Codable, Equatable, Hashable {
+    let id: String
+    let name: String
+    var displayName: String
+    var version: String
+    var description: String
+    var category: String
+    var tags: [String]
+    var sourceURL: String?
+    var localFolderName: String
+    var archiveFileName: String?
+    var sha256: String?
+    var isEnabled: Bool
+    let installedAt: Date
+    var entryFileName: String?
+    var manifestFileName: String?
+}
+
+struct RemoteTrackCandidate: Identifiable, Codable, Equatable, Hashable {
+    let id: String
+    let extensionID: String
+    let title: String
+    let artist: String
+    let album: String
+    let duration: TimeInterval
+    let qualityBadge: String
+    let fileExtension: String
+    let downloadURL: String
+    let headers: [String: String]?
+    let artworkURL: String?
+}
+
+enum ExtensionError: LocalizedError {
+    case invalidRegistryURL
+    case badHTTPStatus(Int)
+    case unsupportedRuntime(String)
+    case sha256Mismatch(expected: String, actual: String)
+    case archiveInvalid(String)
+    case fileWriteFailed(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidRegistryURL:
+            return "Некорректная ссылка на реестр или плагин."
+        case .badHTTPStatus(let code):
+            return "Ошибка сервера: HTTP \(code)."
+        case .unsupportedRuntime(let runtime):
+            return "Рантайм «\(runtime)» не поддерживается на iOS."
+        case .sha256Mismatch(let expected, let actual):
+            return "Не совпал SHA-256 (ожидался \(expected.prefix(8))…, получен \(actual.prefix(8))…)."
+        case .archiveInvalid(let reason):
+            return "Не удалось разобрать пакет .sflx: \(reason)"
+        case .fileWriteFailed(let reason):
+            return "Ошибка сохранения файла: \(reason)"
+        }
+    }
+}
