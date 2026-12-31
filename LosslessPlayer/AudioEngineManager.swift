@@ -1,8 +1,25 @@
 import SwiftUI
 import AVFoundation
+import Accelerate
 import MediaPlayer
 import ActivityKit
 import Combine
+
+enum ArtworkVisualMode: Int, CaseIterable {
+    case artwork
+    case airpodsVisualizer
+    case spectrogram3D
+
+    func next() -> ArtworkVisualMode {
+        let all = Self.allCases
+        return all[(rawValue + 1) % all.count]
+    }
+
+    func previous() -> ArtworkVisualMode {
+        let all = Self.allCases
+        return all[(rawValue - 1 + all.count) % all.count]
+    }
+}
 
 private enum DarwinCommandBridge {
     static let internalNotification = Notification.Name("LosslessPlayerDarwinCommand")
@@ -67,6 +84,25 @@ final class AudioEngineManager: ObservableObject {
     @Published var peakDBFS: Float = -96.0
     @Published var rmsDBFS: Float = -96.0
 
+    // Визуализация (расчёт FFT выполняется ТОЛЬКО когда activeVisualMode != .artwork)
+    static let visualizerBandCount = 40
+    static let spectrogramHistoryDepth = 26
+    @Published var spectrumBands: [Float] = Array(repeating: 0, count: 40)
+    @Published var spectrogramHistory: [[Float]] = Array(
+        repeating: Array(repeating: 0, count: 40),
+        count: 26
+    )
+
+    private var activeVisualMode: ArtworkVisualMode = .artwork
+    private let fftSize = 1024
+    private let log2n: vDSP_Length = 10
+    private var fftSetup: FFTSetup?
+    private var fftWindow: [Float] = []
+    private var windowedBuffer: [Float] = []
+    private var realParts: [Float] = []
+    private var imagParts: [Float] = []
+    private var magnitudes: [Float] = []
+
     var resolveTrackURL: ((TrackItem) -> URL)?
 
     private let engine = AVAudioEngine()
@@ -87,6 +123,14 @@ final class AudioEngineManager: ObservableObject {
     private var playbackHistory: [TrackItem] = []
 
     init() {
+        fftSetup = vDSP_create_fftsetup(log2n, FFTRadix(kFFTRadix2))
+        fftWindow = [Float](repeating: 0, count: fftSize)
+        vDSP_hann_window(&fftWindow, vDSP_Length(fftSize), Int32(vDSP_HANN_NORM))
+        windowedBuffer = [Float](repeating: 0, count: fftSize)
+        realParts = [Float](repeating: 0, count: fftSize / 2)
+        imagParts = [Float](repeating: 0, count: fftSize / 2)
+        magnitudes = [Float](repeating: 0, count: fftSize / 2)
+
         DarwinCommandBridge.registerIfNeeded()
         setupRemoteCommands()
         updateRouteInfo()
@@ -117,6 +161,16 @@ final class AudioEngineManager: ObservableObject {
         removeOutputTap()
         engine.stop()
         endLiveActivity()
+        if let setup = fftSetup {
+            vDSP_destroy_fftsetup(setup)
+        }
+    }
+
+    func setVisualMode(_ mode: ArtworkVisualMode) {
+        activeVisualMode = mode
+        if mode == .artwork {
+            spectrumBands = Array(repeating: 0, count: Self.visualizerBandCount)
+        }
     }
 
     func toggleRepeatMode() {
@@ -319,15 +373,104 @@ final class AudioEngineManager: ObservableObject {
             let peakDB = peak > 0.00001 ? 20.0 * log10(peak) : -96.0
             let rmsDB = rms > 0.00001 ? 20.0 * log10(rms) : -96.0
 
+            let mode = self.activeVisualMode
+            let computedBands: [Float]? = (mode != .artwork) ? self.computeSpectrum(from: buffer) : nil
+
             DispatchQueue.main.async {
                 self.tapSampleRate = buffer.format.sampleRate
                 self.tapChannels = Int(buffer.format.channelCount)
                 self.tapFrameLength = frames
                 self.peakDBFS = peakDB
                 self.rmsDBFS = rmsDB
+
+                if let bands = computedBands {
+                    // Лёгкое сглаживание для плавного движения столбиков
+                    var smoothed = self.spectrumBands
+                    if smoothed.count != bands.count {
+                        smoothed = bands
+                    } else {
+                        for i in 0..<bands.count {
+                            let target = bands[i]
+                            smoothed[i] = target > smoothed[i]
+                                ? smoothed[i] * 0.35 + target * 0.65
+                                : smoothed[i] * 0.72 + target * 0.28
+                        }
+                    }
+                    self.spectrumBands = smoothed
+
+                    if mode == .spectrogram3D {
+                        var history = self.spectrogramHistory
+                        history.append(smoothed)
+                        if history.count > Self.spectrogramHistoryDepth {
+                            history.removeFirst()
+                        }
+                        self.spectrogramHistory = history
+                    }
+                }
             }
         }
         isTapInstalled = true
+    }
+
+    private func computeSpectrum(from buffer: AVAudioPCMBuffer) -> [Float]? {
+        guard let fftSetup = fftSetup,
+              let channelData = buffer.floatChannelData else { return nil }
+
+        let frames = Int(buffer.frameLength)
+        let copyCount = min(frames, fftSize)
+        let chCount = Int(buffer.format.channelCount)
+
+        // Моно-микс с окном Ханна
+        for i in 0..<fftSize {
+            if i < copyCount {
+                var sum: Float = 0
+                for ch in 0..<chCount {
+                    sum += channelData[ch][i]
+                }
+                windowedBuffer[i] = (sum / Float(max(chCount, 1))) * fftWindow[i]
+            } else {
+                windowedBuffer[i] = 0
+            }
+        }
+
+        let halfSize = fftSize / 2
+        realParts.withUnsafeMutableBufferPointer { realBuf in
+            imagParts.withUnsafeMutableBufferPointer { imagBuf in
+                var splitComplex = DSPSplitComplex(realp: realBuf.baseAddress!, imagp: imagBuf.baseAddress!)
+                windowedBuffer.withUnsafeBufferPointer { inputBuf in
+                    inputBuf.baseAddress!.withMemoryRebound(to: DSPComplex.self, capacity: halfSize) { complexPtr in
+                        vDSP_ctoz(complexPtr, 2, &splitComplex, 1, vDSP_Length(halfSize))
+                    }
+                }
+                vDSP_fft_zrip(fftSetup, &splitComplex, 1, log2n, FFTDirection(FFT_FORWARD))
+                vDSP_zvmags(&splitComplex, 1, &magnitudes, 1, vDSP_Length(halfSize))
+            }
+        }
+
+        // Логарифмическое разбиение спектра на N полос (бас -> средние -> высокие)
+        let bandCount = Self.visualizerBandCount
+        var bands = [Float](repeating: 0, count: bandCount)
+        let minBin = 2
+        let maxBin = halfSize - 1
+        let ratio = Float(maxBin) / Float(minBin)
+
+        for i in 0..<bandCount {
+            let startF = Float(minBin) * pow(ratio, Float(i) / Float(bandCount))
+            let endF = Float(minBin) * pow(ratio, Float(i + 1) / Float(bandCount))
+            let startBin = max(minBin, Int(startF))
+            let endBin = max(startBin + 1, min(maxBin, Int(endF)))
+
+            var maxMag: Float = 0
+            for b in startBin..<endBin {
+                if magnitudes[b] > maxMag { maxMag = magnitudes[b] }
+            }
+
+            let db = 10.0 * log10(max(maxMag, 1e-7))
+            let normalized = (db + 42.0) / 56.0
+            bands[i] = max(0, min(1, normalized))
+        }
+
+        return bands
     }
 
     private func removeOutputTap() {
