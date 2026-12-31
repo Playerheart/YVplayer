@@ -121,6 +121,8 @@ final class AudioEngineManager: ObservableObject {
     private var shuffleWasEnabledBeforeRepeatOne = false
     private var playbackHistory: [TrackItem] = []
 
+    private lazy var fallbackArtwork: UIImage = defaultArtworkImage()
+
     init() {
         fftSetup = vDSP_create_fftsetup(log2n, FFTRadix(kFFTRadix2))
         fftWindow = [Float](repeating: 0, count: fftSize)
@@ -586,6 +588,48 @@ final class AudioEngineManager: ObservableObject {
         }
     }
 
+    private func defaultArtworkImage() -> UIImage {
+        if let appIcon = UIImage(named: "AppIcon") {
+            return appIcon
+        }
+        if let icons = Bundle.main.infoDictionary?["CFBundleIcons"] as? [String: Any],
+           let primary = icons["CFBundlePrimaryIcon"] as? [String: Any],
+           let files = primary["CFBundleIconFiles"] as? [String],
+           let lastIconName = files.last,
+           let icon = UIImage(named: lastIconName) {
+            return icon
+        }
+        let size = CGSize(width: 512, height: 512)
+        let renderer = UIGraphicsImageRenderer(size: size)
+        return renderer.image { ctx in
+            let cgCtx = ctx.cgContext
+            let colors = [
+                UIColor(red: 0.16, green: 0.10, blue: 0.26, alpha: 1.0).cgColor,
+                UIColor(red: 0.06, green: 0.05, blue: 0.10, alpha: 1.0).cgColor
+            ] as CFArray
+            let colorSpace = CGColorSpaceCreateDeviceRGB()
+            if let gradient = CGGradient(colorsSpace: colorSpace, colors: colors, locations: [0.0, 1.0]) {
+                cgCtx.drawLinearGradient(
+                    gradient,
+                    start: .zero,
+                    end: CGPoint(x: size.width, y: size.height),
+                    options: []
+                )
+            }
+            if let symbol = UIImage(systemName: "waveform.circle.fill")?
+                .withTintColor(.white.withAlphaComponent(0.9), renderingMode: .alwaysOriginal) {
+                let iconSize: CGFloat = 240
+                let rect = CGRect(
+                    x: (size.width - iconSize) / 2,
+                    y: (size.height - iconSize) / 2,
+                    width: iconSize,
+                    height: iconSize
+                )
+                symbol.draw(in: rect)
+            }
+        }
+    }
+
     func togglePlayback() {
         guard audioFile != nil else { return }
         if isPlaying {
@@ -678,16 +722,15 @@ final class AudioEngineManager: ObservableObject {
     }
 
     private func updateNowPlayingInfo() {
-        var info: [String: Any] = [
+        let displayArtwork = artwork ?? fallbackArtwork
+        let info: [String: Any] = [
             MPMediaItemPropertyTitle: trackTitle,
             MPMediaItemPropertyArtist: trackArtist,
             MPMediaItemPropertyPlaybackDuration: duration,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: currentTime,
-            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0
+            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0,
+            MPMediaItemPropertyArtwork: MPMediaItemArtwork(boundsSize: displayArtwork.size) { _ in displayArtwork }
         ]
-        if let artwork {
-            info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: artwork.size) { _ in artwork }
-        }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
     }
 
