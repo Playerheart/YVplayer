@@ -185,7 +185,7 @@ struct ExtensionsAndDownloadsSheet: View {
                     registrySection
                 }
             }
-            .navigationTitle("Загрузки и плагины")
+            .navigationTitle("Загрузки")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
@@ -237,7 +237,7 @@ struct ExtensionsAndDownloadsSheet: View {
                 duplicateDecisionSheet(for: context)
             }
             .alert(
-                "Загрузки и плагины",
+                "Загрузки",
                 isPresented: Binding(
                     get: { localAlertMessage != nil },
                     set: { if !$0 { localAlertMessage = nil } }
