@@ -36,7 +36,7 @@ private func hmacSHA256Base64URL(key: Data, message: Data) -> String {
     return Data(mac).base64URLNoPad
 }
 
-func randomHex(byteCount: Int = 16) -> String {
+public func randomHex(byteCount: Int = 16) -> String {
     var bytes = [UInt8](repeating: 0, count: byteCount)
     _ = SecRandomCopyBytes(kSecRandomDefault, byteCount, &bytes)
     return Data(bytes).lowerHex
