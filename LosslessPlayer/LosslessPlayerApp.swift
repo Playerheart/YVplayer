@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import AVFoundation
 import AVKit
 import MediaPlayer
 import UniformTypeIdentifiers
@@ -274,6 +275,36 @@ struct Spectrogram3DView: View {
     }
 }
 
+struct LyricsCardView: View {
+    let text: String
+
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(
+                    LinearGradient(
+                        colors: [
+                            Color(red: 0.11, green: 0.09, blue: 0.15),
+                            Color(red: 0.05, green: 0.05, blue: 0.08)
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
+
+            ScrollView(showsIndicators: true) {
+                Text(text)
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.92))
+                    .lineSpacing(6)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(18)
+            }
+        }
+        .aspectRatio(1, contentMode: .fit)
+    }
+}
+
 struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var library = TrackLibraryStore()
@@ -291,8 +322,15 @@ struct ContentView: View {
     @State private var isDraggingSlider = false
     @State private var dragValue: TimeInterval = 0
     @State private var visualMode: ArtworkVisualMode = .artwork
+    @State private var currentLyrics: String?
+    @State private var showLyricsCard = false
 
     private let enableArtworkGradient = false
+
+    private var hasLyrics: Bool {
+        guard let currentLyrics else { return false }
+        return !currentLyrics.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 
     private var importContentTypes: [UTType] {
         var types: [UTType] = [.audio]
@@ -321,11 +359,23 @@ struct ContentView: View {
                 HStack(spacing: 6) {
                     ForEach(ArtworkVisualMode.allCases, id: \.rawValue) { mode in
                         Circle()
-                            .fill(visualMode == mode ? Color.white.opacity(0.85) : Color.white.opacity(0.25))
+                            .fill(!showLyricsCard && visualMode == mode ? Color.white.opacity(0.85) : Color.white.opacity(0.25))
                             .frame(width: 6, height: 6)
                             .onTapGesture {
                                 withAnimation(.easeInOut(duration: 0.25)) {
+                                    showLyricsCard = false
                                     visualMode = mode
+                                }
+                            }
+                    }
+
+                    if hasLyrics {
+                        Circle()
+                            .fill(showLyricsCard ? Color.white.opacity(0.85) : Color.white.opacity(0.25))
+                            .frame(width: 6, height: 6)
+                            .onTapGesture {
+                                withAnimation(.easeInOut(duration: 0.25)) {
+                                    showLyricsCard = true
                                 }
                             }
                     }
@@ -358,6 +408,9 @@ struct ContentView: View {
             }
             audio.syncQueue(with: library.tracks)
             audio.setVisualMode(visualMode)
+        }
+        .task(id: audio.currentTrack?.id) {
+            await loadLyrics(for: audio.currentTrack)
         }
         .onChange(of: visualMode) { _, newMode in
             audio.setVisualMode(newMode)
@@ -432,13 +485,17 @@ struct ContentView: View {
 
     private var artworkCard: some View {
         Group {
-            switch visualMode {
-            case .artwork:
-                staticArtworkView
-            case .airpodsVisualizer:
-                AirPodsVisualizerView(bands: audio.spectrumBands)
-            case .spectrogram3D:
-                Spectrogram3DView(history: audio.spectrogramHistory)
+            if showLyricsCard, let lyrics = currentLyrics, hasLyrics {
+                LyricsCardView(text: lyrics)
+            } else {
+                switch visualMode {
+                case .artwork:
+                    staticArtworkView
+                case .airpodsVisualizer:
+                    AirPodsVisualizerView(bands: audio.spectrumBands)
+                case .spectrogram3D:
+                    Spectrogram3DView(history: audio.spectrogramHistory)
+                }
             }
         }
         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -452,13 +509,71 @@ struct ContentView: View {
                     guard abs(value.translation.width) > abs(value.translation.height) else { return }
                     withAnimation(.easeInOut(duration: 0.25)) {
                         if value.translation.width < -24 {
-                            visualMode = visualMode.next()
+                            advanceCardForward()
                         } else if value.translation.width > 24 {
-                            visualMode = visualMode.previous()
+                            advanceCardBackward()
                         }
                     }
                 }
         )
+    }
+
+    private func advanceCardForward() {
+        let modes = ArtworkVisualMode.allCases
+        if showLyricsCard {
+            showLyricsCard = false
+            if let first = modes.first { visualMode = first }
+            return
+        }
+        if hasLyrics, let last = modes.last, visualMode == last {
+            showLyricsCard = true
+            return
+        }
+        visualMode = visualMode.next()
+    }
+
+    private func advanceCardBackward() {
+        let modes = ArtworkVisualMode.allCases
+        if showLyricsCard {
+            showLyricsCard = false
+            if let last = modes.last { visualMode = last }
+            return
+        }
+        if hasLyrics, let first = modes.first, visualMode == first {
+            showLyricsCard = true
+            return
+        }
+        visualMode = visualMode.previous()
+    }
+
+    private func loadLyrics(for track: TrackItem?) async {
+        guard let track else {
+            currentLyrics = nil
+            showLyricsCard = false
+            return
+        }
+        let url = library.fileURL(for: track)
+        let asset = AVURLAsset(url: url)
+        var found: String?
+
+        if let metadata = try? await asset.load(.metadata) {
+            let lyricsItems = AVMetadataItem.metadataItems(from: metadata, filteredByIdentifier: .iTunesMetadataLyrics)
+            if let item = lyricsItems.first,
+               let text = try? await item.load(.stringValue) {
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    found = trimmed
+                }
+            }
+        }
+
+        if Task.isCancelled { return }
+        await MainActor.run {
+            currentLyrics = found
+            if !hasLyrics {
+                showLyricsCard = false
+            }
+        }
     }
 
     private var staticArtworkView: some View {
@@ -522,13 +637,6 @@ struct ContentView: View {
                     Text(error)
                         .font(.caption)
                         .foregroundStyle(.red.opacity(0.95))
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-
-                if let importMessage = library.lastImportMessage {
-                    Text(importMessage)
-                        .font(.caption)
-                        .foregroundStyle(importMessage.contains("Ошибка") ? Color.red.opacity(0.95) : Color.white.opacity(0.75))
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
@@ -696,7 +804,7 @@ struct ContentView: View {
                             size: 36,
                             lineWidth: 2.2,
                             showPercentText: false,
-                            tint: .pink
+                            tint: .blue
                         )
                     }
                     Image(systemName: "arrow.down.circle")
@@ -706,7 +814,7 @@ struct ContentView: View {
                 .frame(width: 44, height: 44)
             }
             .frame(maxWidth: .infinity)
-            .accessibilityLabel("Загрузки и плагины")
+            .accessibilityLabel("Загрузки")
 
             RoutePickerView()
                 .frame(width: 34, height: 34)
