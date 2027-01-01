@@ -89,8 +89,8 @@ struct ExtensionsAndDownloadsSheet: View {
             }
         case .year:
             return searchResults.sorted {
-                let y0 = extractedYear(from: $0.album) ?? 0
-                let y1 = extractedYear(from: $1.album) ?? 0
+                let y0 = releaseYear(for: $0) ?? 0
+                let y1 = releaseYear(for: $1) ?? 0
                 if y0 != y1 {
                     return y0 > y1
                 }
@@ -109,7 +109,7 @@ struct ExtensionsAndDownloadsSheet: View {
 
         return buckets.map { key, items in
             let artist = items.first?.artist ?? "Неизвестный исполнитель"
-            let year = extractedYear(from: key)
+            let year = items.compactMap { releaseYear(for: $0) }.first ?? extractedYear(from: key)
             return AlbumGroup(id: key, title: key, artist: artist, year: year, tracks: items)
         }
         .sorted {
@@ -237,6 +237,14 @@ struct ExtensionsAndDownloadsSheet: View {
                 Button("ОК", role: .cancel) {}
             } message: {
                 Text(localAlertMessage ?? "")
+            }
+            .onChange(of: runtime.previewError) { _, errorText in
+                if let errorText, !errorText.isEmpty {
+                    localAlertMessage = errorText
+                }
+            }
+            .onDisappear {
+                runtime.clearPreviewCache()
             }
             .task {
                 if store.registryExtensions.isEmpty && !store.isLoadingRegistry {
@@ -485,6 +493,9 @@ struct ExtensionsAndDownloadsSheet: View {
     private func candidateRow(_ candidate: RemoteTrackCandidate) -> some View {
         let isDownloading = runtime.downloadingCandidateIDs.contains(candidate.id)
         let isActiveDownload = runtime.activeDownloadCandidateID == candidate.id
+        let isThisPreview = runtime.previewCandidateID == candidate.id
+        let isThisPreviewLoading = isThisPreview && runtime.isPreviewLoading
+        let isThisPreviewPlaying = isThisPreview && runtime.isPreviewPlaying
         let existingURL = findExistingLibraryURL(for: candidate)
 
         return HStack(spacing: 12) {
@@ -518,6 +529,24 @@ struct ExtensionsAndDownloadsSheet: View {
             }
 
             Spacer(minLength: 8)
+
+            Button {
+                runtime.togglePreview(for: candidate, store: store)
+            } label: {
+                ZStack {
+                    if isThisPreviewLoading {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Image(systemName: isThisPreviewPlaying ? "pause.circle.fill" : "play.circle")
+                            .font(.system(size: 25))
+                            .foregroundStyle(isThisPreviewPlaying ? Color.pink : Color.secondary)
+                    }
+                }
+                .frame(width: 28, height: 28)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(isThisPreviewPlaying ? "Остановить превью \(candidate.title)" : "Предпрослушать \(candidate.title)")
 
             if isActiveDownload, let progress = runtime.activeDownloadProgress {
                 DownloadProgressRing(progress: progress, size: 34, lineWidth: 2.8, showPercentText: true)
@@ -1023,6 +1052,13 @@ struct ExtensionsAndDownloadsSheet: View {
 
     private func normalize(_ value: String) -> String {
         value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    private func releaseYear(for candidate: RemoteTrackCandidate) -> Int? {
+        if let date = candidate.releaseDate, let year = extractedYear(from: date) {
+            return year
+        }
+        return extractedYear(from: candidate.album)
     }
 
     private func extractedYear(from text: String) -> Int? {
