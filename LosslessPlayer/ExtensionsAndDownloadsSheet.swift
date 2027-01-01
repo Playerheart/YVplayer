@@ -17,6 +17,10 @@ struct ExtensionsAndDownloadsSheet: View {
     @State private var showRegistrySettings = false
     @State private var localAlertMessage: String?
 
+    @State private var editingSettingsExtension: InstalledExtension?
+    @State private var draftEndpoint = ""
+    @State private var draftApiKey = ""
+
     private enum SheetTab: String, CaseIterable, Identifiable {
         case search = "Поиск"
         case installed = "Установленные"
@@ -116,6 +120,9 @@ struct ExtensionsAndDownloadsSheet: View {
             }
             .sheet(isPresented: $showRegistrySettings) {
                 registrySettingsSheet
+            }
+            .sheet(item: $editingSettingsExtension) { ext in
+                extensionSettingsSheet(for: ext)
             }
             .alert(
                 "Загрузки и плагины",
@@ -246,6 +253,7 @@ struct ExtensionsAndDownloadsSheet: View {
             } else {
                 List {
                     ForEach(store.installedExtensions) { ext in
+                        let hasEndpoint = !runtime.customEndpoint(for: ext.id).isEmpty
                         HStack(alignment: .center, spacing: 12) {
                             VStack(alignment: .leading, spacing: 3) {
                                 HStack(spacing: 6) {
@@ -268,6 +276,12 @@ struct ExtensionsAndDownloadsSheet: View {
                                         .padding(.vertical, 2)
                                         .background(Color.secondary.opacity(0.18), in: Capsule())
 
+                                    if hasEndpoint {
+                                        Text("customEndpoint")
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(.green)
+                                    }
+
                                     if ext.entryFileName == nil {
                                         Text("JS-файл не найден")
                                             .font(.caption2)
@@ -277,6 +291,17 @@ struct ExtensionsAndDownloadsSheet: View {
                             }
 
                             Spacer(minLength: 8)
+
+                            Button {
+                                draftEndpoint = runtime.customEndpoint(for: ext.id)
+                                draftApiKey = runtime.customEndpointApiKey(for: ext.id)
+                                editingSettingsExtension = ext
+                            } label: {
+                                Image(systemName: hasEndpoint ? "gearshape.fill" : "gearshape")
+                                    .foregroundStyle(hasEndpoint ? Color.accentColor : Color.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Настройки \(ext.displayName)")
 
                             Toggle(
                                 "",
@@ -300,6 +325,64 @@ struct ExtensionsAndDownloadsSheet: View {
                 .listStyle(.plain)
             }
         }
+    }
+
+    private func extensionSettingsSheet(for ext: InstalledExtension) -> some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("http://192.168.1.10:8000", text: $draftEndpoint)
+                        .keyboardType(.URL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                } header: {
+                    Text("Custom endpoint (URL)")
+                } footer: {
+                    Text("Базовый URL своего совместимого сервера (например, qobuz-rest-api). Используется до основного API и обходит api.zarz.moe.")
+                }
+
+                Section {
+                    SecureField("Необязательно", text: $draftApiKey)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                } header: {
+                    Text("Custom endpoint API key")
+                } footer: {
+                    Text("Если задан, отправляется в заголовке X-API-Key.")
+                }
+
+                Section {
+                    Button(role: .destructive) {
+                        draftEndpoint = ""
+                        draftApiKey = ""
+                        runtime.setCustomEndpoint("", for: ext.id)
+                        runtime.setCustomEndpointApiKey("", for: ext.id)
+                        editingSettingsExtension = nil
+                    } label: {
+                        Text("Очистить настройки")
+                    }
+                }
+            }
+            .navigationTitle(ext.displayName)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Отмена") {
+                        editingSettingsExtension = nil
+                    }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Сохранить") {
+                        runtime.setCustomEndpoint(draftEndpoint, for: ext.id)
+                        runtime.setCustomEndpointApiKey(draftApiKey, for: ext.id)
+                        editingSettingsExtension = nil
+                    }
+                    .fontWeight(.semibold)
+                }
+            }
+        }
+        .presentationDetents([.medium])
+        .presentationDragIndicator(.visible)
     }
 
     private var registrySection: some View {
