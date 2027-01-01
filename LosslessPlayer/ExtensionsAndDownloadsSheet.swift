@@ -16,6 +16,7 @@ struct ExtensionsAndDownloadsSheet: View {
     @State private var showFileImporter = false
     @State private var showRegistrySettings = false
     @State private var localAlertMessage: String?
+    @State private var isVerifying = false
 
     @State private var editingSettingsExtension: InstalledExtension?
     @State private var draftEndpoint = ""
@@ -57,6 +58,10 @@ struct ExtensionsAndDownloadsSheet: View {
                 .padding(.horizontal, 16)
                 .padding(.top, 8)
                 .padding(.bottom, 10)
+
+                if let extID = runtime.pendingVerificationExtensionID {
+                    verificationBanner(for: extID)
+                }
 
                 if let status = activeStatusBanner {
                     Text(status)
@@ -141,6 +146,37 @@ struct ExtensionsAndDownloadsSheet: View {
                 }
             }
         }
+    }
+
+    private func verificationBanner(for extensionID: String) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "checkmark.shield")
+                .foregroundStyle(.orange)
+                .font(.body.weight(.semibold))
+
+            Text("Требуется проверка для \(extensionID)")
+                .font(.footnote.weight(.medium))
+                .lineLimit(1)
+
+            Spacer(minLength: 4)
+
+            if isVerifying {
+                ProgressView()
+                    .controlSize(.small)
+            } else {
+                Button("Пройти") {
+                    verifySession(for: extensionID)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .tint(.orange)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+        .padding(.horizontal, 16)
+        .padding(.bottom, 8)
     }
 
     private var activeStatusBanner: String? {
@@ -351,6 +387,25 @@ struct ExtensionsAndDownloadsSheet: View {
                     Text("Если задан, отправляется в заголовке X-API-Key.")
                 }
 
+                if runtime.signedSessionConfig(for: ext.id) != nil {
+                    Section("Сессия") {
+                        Button("Пройти проверку") {
+                            editingSettingsExtension = nil
+                            verifySession(for: ext.id)
+                        }
+                        .disabled(isVerifying)
+
+                        Button(role: .destructive) {
+                            Task {
+                                await runtime.clearSignedSession(for: ext.id)
+                                runtime.lastStatus = "Сессия \(ext.displayName) сброшена."
+                            }
+                        } label: {
+                            Text("Сбросить сессию")
+                        }
+                    }
+                }
+
                 Section {
                     Button(role: .destructive) {
                         draftEndpoint = ""
@@ -381,7 +436,7 @@ struct ExtensionsAndDownloadsSheet: View {
                 }
             }
         }
-        .presentationDetents([.medium])
+        .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
     }
 
@@ -614,7 +669,7 @@ struct ExtensionsAndDownloadsSheet: View {
         }
     }
 
-    private func download(_ candidate: RemoteTrackCandidate) {
+    private func download(_ candidate: RemoteTrackCandidate, allowAutoVerify: Bool = true) {
         Task {
             do {
                 let savedURL = try await runtime.downloadTrack(
@@ -623,8 +678,37 @@ struct ExtensionsAndDownloadsSheet: View {
                     store: store
                 )
                 await onTrackDownloaded(savedURL)
+            } catch SignedSessionError.verificationRequired {
+                if allowAutoVerify {
+                    verifySession(for: candidate.extensionID) {
+                        download(candidate, allowAutoVerify: false)
+                    }
+                } else {
+                    runtime.lastStatus = "Требуется повторная проверка для \(candidate.extensionID)."
+                }
             } catch {
                 localAlertMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func verifySession(for extensionID: String, onSuccess: (() -> Void)? = nil) {
+        guard !isVerifying else { return }
+        isVerifying = true
+        Task {
+            defer { isVerifying = false }
+            do {
+                try await runtime.startVerification(for: extensionID)
+                runtime.lastStatus = "Проверка для \(extensionID) пройдена."
+                onSuccess?()
+            } catch {
+                let nsError = error as NSError
+                let isUserCancel = nsError.domain == "com.apple.AuthenticationServices.WebAuthenticationSession" && nsError.code == 1
+                if isUserCancel {
+                    runtime.lastStatus = "Проверка отменена."
+                } else {
+                    localAlertMessage = error.localizedDescription
+                }
             }
         }
     }
