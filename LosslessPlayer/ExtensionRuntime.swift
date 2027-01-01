@@ -18,11 +18,11 @@ final class ExtensionRuntime: ObservableObject {
     private let logLock = NSLock()
     private var rawLogEntries: [String] = []
     private let maxLogEntries = 2000
-    private let maxBodyLogLength = 8000
+    nonisolated private let maxBodyLogLength = 8000
 
-    private static let settingsPrefix = "losslessplayer.ext.settings."
+    nonisolated private static let settingsPrefix = "losslessplayer.ext.settings."
 
-    private static let logTimestampFormatter: DateFormatter = {
+    nonisolated private static let logTimestampFormatter: DateFormatter = {
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")
         f.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
@@ -135,14 +135,11 @@ final class ExtensionRuntime: ObservableObject {
         let line = "[\(stamp)] [\(level)] [\(category)] \(message)"
         Task { @MainActor [weak self] in
             guard let self else { return }
-            self.logLock.lock()
             self.rawLogEntries.append(line)
             if self.rawLogEntries.count > self.maxLogEntries {
                 self.rawLogEntries.removeFirst(self.rawLogEntries.count - self.maxLogEntries)
             }
-            let updated = self.rawLogEntries
-            self.logLock.unlock()
-            self.debugLogEntries = updated
+            self.debugLogEntries = self.rawLogEntries
         }
     }
 
@@ -465,7 +462,7 @@ final class ExtensionRuntime: ObservableObject {
         }
     }
 
-    private func installHostBridge(into context: JSContext, extensionID: String) {
+    nonisolated private func installHostBridge(into context: JSContext, extensionID: String) {
         let storagePrefix = "losslessplayer.ext.storage.\(extensionID)."
         let bodyLimit = maxBodyLogLength
 
@@ -713,7 +710,7 @@ final class ExtensionRuntime: ObservableObject {
         """)
     }
 
-    private static func syncDownloadFile(urlString: String, outputPath: String, headersJSON: String?) -> String {
+    nonisolated private static func syncDownloadFile(urlString: String, outputPath: String, headersJSON: String?) -> String {
         guard let url = URL(string: urlString), url.scheme == "https" || url.scheme == "http" else {
             return encodeJSON(["success": false, "error": "Invalid download URL", "error_type": "download_error"])
         }
@@ -760,7 +757,7 @@ final class ExtensionRuntime: ObservableObject {
         }
     }
 
-    private static func syncDownloadSegments(urlsJSON: String, outputPath: String, headersJSON: String?) -> String {
+    nonisolated private static func syncDownloadSegments(urlsJSON: String, outputPath: String, headersJSON: String?) -> String {
         guard let uData = urlsJSON.data(using: .utf8),
               let urlStrings = try? JSONSerialization.jsonObject(with: uData) as? [String],
               !urlStrings.isEmpty else {
@@ -817,7 +814,7 @@ final class ExtensionRuntime: ObservableObject {
         return encodeJSON(["success": true, "segments": urlStrings.count, "bytes": totalBytes])
     }
 
-    private static func parseCandidates(from data: Data, extensionID: String) -> [RemoteTrackCandidate] {
+    nonisolated private static func parseCandidates(from data: Data, extensionID: String) -> [RemoteTrackCandidate] {
         guard let root = try? JSONSerialization.jsonObject(with: data) else { return [] }
 
         let items: [[String: Any]]
@@ -931,7 +928,7 @@ final class ExtensionRuntime: ObservableObject {
         return candidate
     }
 
-    private static func stringifyHeaders(_ raw: [AnyHashable: Any]) -> [String: String] {
+    nonisolated private static func stringifyHeaders(_ raw: [AnyHashable: Any]) -> [String: String] {
         var out: [String: String] = [:]
         for (k, v) in raw {
             out[String(describing: k)] = String(describing: v)
@@ -939,7 +936,7 @@ final class ExtensionRuntime: ObservableObject {
         return out
     }
 
-    private static func jsonLiteral(_ value: String) -> String {
+    nonisolated private static func jsonLiteral(_ value: String) -> String {
         guard let data = try? JSONSerialization.data(withJSONObject: [value]),
               let arrayString = String(data: data, encoding: .utf8),
               arrayString.count >= 2 else {
@@ -948,7 +945,7 @@ final class ExtensionRuntime: ObservableObject {
         return String(arrayString.dropFirst().dropLast())
     }
 
-    private static func encodeJSON(_ dict: [String: Any]) -> String {
+    nonisolated private static func encodeJSON(_ dict: [String: Any]) -> String {
         guard let data = try? JSONSerialization.data(withJSONObject: dict),
               let str = String(data: data, encoding: .utf8) else {
             return "{}"
