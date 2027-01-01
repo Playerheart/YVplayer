@@ -413,6 +413,7 @@ struct ContentView: View {
             ExtensionsAndDownloadsSheet(
                 store: extensionStore,
                 runtime: extensionRuntime,
+                library: library,
                 tracksDirectory: library.tracksDirectory,
                 onTrackDownloaded: { _ in
                     await library.rescanSandbox(silent: false)
@@ -688,10 +689,21 @@ struct ContentView: View {
             Button {
                 showExtensionsSheet = true
             } label: {
-                Image(systemName: "arrow.down.circle")
-                    .font(.system(size: 20, weight: .medium))
-                    .foregroundStyle(Color.white.opacity(0.75))
-                    .frame(width: 44, height: 44)
+                ZStack {
+                    if let progress = extensionRuntime.activeDownloadProgress {
+                        DownloadProgressRing(
+                            progress: progress,
+                            size: 36,
+                            lineWidth: 2.2,
+                            showPercentText: false,
+                            tint: .pink
+                        )
+                    }
+                    Image(systemName: "arrow.down.circle")
+                        .font(.system(size: 20, weight: .medium))
+                        .foregroundStyle(Color.white.opacity(0.75))
+                }
+                .frame(width: 44, height: 44)
             }
             .frame(maxWidth: .infinity)
             .accessibilityLabel("Загрузки и плагины")
