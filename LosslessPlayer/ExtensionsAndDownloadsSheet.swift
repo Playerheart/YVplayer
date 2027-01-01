@@ -530,23 +530,25 @@ struct ExtensionsAndDownloadsSheet: View {
 
             Spacer(minLength: 8)
 
-            Button {
-                runtime.togglePreview(for: candidate, store: store)
-            } label: {
-                ZStack {
-                    if isThisPreviewLoading {
-                        ProgressView()
-                            .controlSize(.small)
-                    } else {
-                        Image(systemName: isThisPreviewPlaying ? "pause.circle.fill" : "play.circle")
-                            .font(.system(size: 25))
-                            .foregroundStyle(isThisPreviewPlaying ? Color.pink : Color.secondary)
+            if let previewURL = candidate.previewURL, !previewURL.isEmpty {
+                Button {
+                    runtime.togglePreview(for: candidate, store: store)
+                } label: {
+                    ZStack {
+                        if isThisPreviewLoading {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Image(systemName: isThisPreviewPlaying ? "pause.circle.fill" : "play.circle")
+                                .font(.system(size: 25))
+                                .foregroundStyle(isThisPreviewPlaying ? Color.pink : Color.secondary)
+                        }
                     }
+                    .frame(width: 28, height: 28)
                 }
-                .frame(width: 28, height: 28)
+                .buttonStyle(.plain)
+                .accessibilityLabel(isThisPreviewPlaying ? "Остановить превью \(candidate.title)" : "Предпрослушать \(candidate.title)")
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel(isThisPreviewPlaying ? "Остановить превью \(candidate.title)" : "Предпрослушать \(candidate.title)")
 
             if isActiveDownload, let progress = runtime.activeDownloadProgress {
                 DownloadProgressRing(progress: progress, size: 34, lineWidth: 2.8, showPercentText: true)
