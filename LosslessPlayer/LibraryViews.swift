@@ -477,18 +477,45 @@ struct TrackRowView: View {
     let onAddToPlaylist: () -> Void
     let onDelete: () -> Void
 
+    private var qualityBadgeText: String {
+        let khz: String
+        if track.sampleRate > 0 {
+            khz = String(format: "%.1fkHz", track.sampleRate / 1000.0)
+                .replacingOccurrences(of: ".0kHz", with: "kHz")
+        } else {
+            khz = "44.1kHz"
+        }
+        let ext = track.fileExtension.uppercased()
+        let prefix = (ext == "FLAC" || ext == "ALAC" || ext == "WAV" || ext == "AIFF" || ext == "AIF") ? "16bit" : ext
+        return "\(prefix)/\(khz)"
+    }
+
     var body: some View {
         Button(action: onPlay) {
             HStack(spacing: 10) {
-                VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: 4) {
                     Text(track.title)
                         .font(.body.weight(isCurrent ? .bold : .regular))
                         .foregroundStyle(isCurrent ? .pink : .primary)
                         .lineLimit(1)
-                    Text("\(track.artist) • \(track.fileExtension) • \(Int(track.sampleRate)) Гц • \(formatBytes(track.fileSizeBytes))")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+
+                    HStack(spacing: 6) {
+                        Text(track.artist)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+
+                        Text(qualityBadgeText)
+                            .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(.primary.opacity(0.88))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background(Color.secondary.opacity(0.20), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+
+                        Text(formatBytes(track.fileSizeBytes))
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
                 }
                 Spacer()
                 if isFavorite {
