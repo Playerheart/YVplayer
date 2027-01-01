@@ -475,7 +475,11 @@ struct ExtensionsAndDownloadsSheet: View {
     private func download(_ candidate: RemoteTrackCandidate) {
         Task {
             do {
-                let savedURL = try await runtime.downloadTrack(candidate, to: tracksDirectory)
+                let savedURL = try await runtime.downloadTrack(
+                    candidate,
+                    to: tracksDirectory,
+                    store: store
+                )
                 await onTrackDownloaded(savedURL)
             } catch {
                 localAlertMessage = error.localizedDescription
