@@ -20,6 +20,8 @@ final class ExtensionRuntime: ObservableObject {
     private let maxLogEntries = 2000
     private let maxBodyLogLength = 8000
 
+    private static let settingsPrefix = "losslessplayer.ext.settings."
+
     private static let logTimestampFormatter: DateFormatter = {
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")
@@ -33,6 +35,68 @@ final class ExtensionRuntime: ObservableObject {
         f.dateFormat = "yyyy-MM-dd_HH-mm-ss"
         return f
     }()
+
+    // MARK: - Per-extension settings (customEndpoint / API Key)
+
+    nonisolated private static func settingsKey(extensionID: String, field: String) -> String {
+        "\(settingsPrefix)\(extensionID).\(field)"
+    }
+
+    func customEndpoint(for extensionID: String) -> String {
+        UserDefaults.standard.string(forKey: Self.settingsKey(extensionID: extensionID, field: "customEndpoint")) ?? ""
+    }
+
+    func setCustomEndpoint(_ value: String, for extensionID: String) {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        let key = Self.settingsKey(extensionID: extensionID, field: "customEndpoint")
+        if trimmed.isEmpty {
+            UserDefaults.standard.removeObject(forKey: key)
+        } else {
+            UserDefaults.standard.set(trimmed, forKey: key)
+        }
+        objectWillChange.send()
+        appendLog(level: "INFO", category: "SETTINGS:\(extensionID)", message: "customEndpoint = \(trimmed.isEmpty ? "(cleared)" : trimmed)")
+    }
+
+    func customEndpointApiKey(for extensionID: String) -> String {
+        UserDefaults.standard.string(forKey: Self.settingsKey(extensionID: extensionID, field: "customEndpointApiKey")) ?? ""
+    }
+
+    func setCustomEndpointApiKey(_ value: String, for extensionID: String) {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        let key = Self.settingsKey(extensionID: extensionID, field: "customEndpointApiKey")
+        if trimmed.isEmpty {
+            UserDefaults.standard.removeObject(forKey: key)
+        } else {
+            UserDefaults.standard.set(trimmed, forKey: key)
+        }
+        objectWillChange.send()
+        appendLog(level: "INFO", category: "SETTINGS:\(extensionID)", message: "customEndpointApiKey = \(trimmed.isEmpty ? "(cleared)" : "(set, \(trimmed.count) chars)")")
+    }
+
+    nonisolated private static func buildSettingsJSON(for extensionID: String) -> (json: String, redacted: String) {
+        let defaults = UserDefaults.standard
+        let endpoint = (defaults.string(forKey: settingsKey(extensionID: extensionID, field: "customEndpoint")) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let apiKey = (defaults.string(forKey: settingsKey(extensionID: extensionID, field: "customEndpointApiKey")) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        var payload: [String: Any] = [:]
+        var redacted: [String: Any] = [:]
+
+        if !endpoint.isEmpty {
+            payload["customEndpoint"] = endpoint
+            redacted["customEndpoint"] = endpoint
+        }
+        if !apiKey.isEmpty {
+            payload["customEndpointApiKey"] = apiKey
+            redacted["customEndpointApiKey"] = "***"
+        }
+
+        return (encodeJSON(payload), encodeJSON(redacted))
+    }
+
+    // MARK: - Logging
 
     func clearDebugLog() {
         logLock.lock()
@@ -87,6 +151,8 @@ final class ExtensionRuntime: ObservableObject {
         let prefix = text.prefix(limit)
         return "\(prefix)\n... [truncated, total \(text.count) chars]"
     }
+
+    // MARK: - Search & Download
 
     func search(
         query: String,
@@ -261,11 +327,13 @@ final class ExtensionRuntime: ObservableObject {
                     return
                 }
 
+                let settings = Self.buildSettingsJSON(for: ext.id)
+                self.appendLog(level: "DEBUG", category: "JS:\(ext.id)", message: "initialize(\(settings.redacted))")
                 _ = context.evaluateScript("""
                 (function() {
                     var ext = globalThis.__registeredExtension;
                     if (ext && typeof ext.initialize === 'function') {
-                        try { ext.initialize({}); } catch (e) { log.error("initialize failed: " + e); }
+                        try { ext.initialize(\(settings.json)); } catch (e) { log.error("initialize failed: " + e); }
                     }
                 })();
                 """)
@@ -349,18 +417,19 @@ final class ExtensionRuntime: ObservableObject {
                 let escapedID = Self.jsonLiteral(trackID)
                 let escapedQuality = Self.jsonLiteral(quality)
                 let escapedPath = Self.jsonLiteral(outputPath)
+                let settings = Self.buildSettingsJSON(for: ext.id)
 
                 self.appendLog(
                     level: "INFO",
                     category: "JS:\(ext.id)",
-                    message: "CALL download(trackID=\(escapedID), quality=\(escapedQuality), outputPath=\(escapedPath))"
+                    message: "initialize(\(settings.redacted)) + CALL download(trackID=\(escapedID), quality=\(escapedQuality), outputPath=\(escapedPath))"
                 )
 
                 let invocation = """
                 (function() {
                     var ext = globalThis.__registeredExtension;
                     if (ext && typeof ext.initialize === 'function') {
-                        try { ext.initialize({}); } catch (e) { log.error("initialize failed: " + e); }
+                        try { ext.initialize(\(settings.json)); } catch (e) { log.error("initialize failed: " + e); }
                     }
                     if (!ext || typeof ext.download !== 'function') {
                         return JSON.stringify({ success: false, error_message: "Плагин не реализует метод download()." });
