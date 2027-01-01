@@ -67,9 +67,17 @@ final class ExtensionRuntime: ObservableObject {
         "\(sessionRecordPrefix)\(extensionID)"
     }
 
+    private func ensureSignedSessionConfigured(for ext: InstalledExtension, store: ExtensionStore?) {
+        guard signedSessionConfig(for: ext.id) == nil,
+              let config = store?.readSignedSessionConfig(for: ext) else {
+            return
+        }
+        configureSignedSession(config, for: ext.id)
+    }
+
     func configureSignedSession(_ config: SignedSessionConfig, for extensionID: String) {
         saveSignedSessionConfig(config, for: extensionID)
-        let record = loadSignedSessionRecord(for: extensionID)
+        let record = Self.loadSignedSessionRecord(for: extensionID)
         let client = SignedSessionClient(config: config, record: record)
         sessionLock.lock()
         signedSessionClients[extensionID] = client
@@ -391,6 +399,7 @@ final class ExtensionRuntime: ObservableObject {
                 continue
             }
             lastSearchExtensions[ext.id] = ext
+            ensureSignedSessionConfigured(for: ext, store: store)
 
             do {
                 let items = try await executeSearch(query: trimmed, script: script, ext: ext)
@@ -450,6 +459,8 @@ final class ExtensionRuntime: ObservableObject {
             appendLog(level: "ERROR", category: "DOWNLOAD", message: message)
             throw ExtensionError.archiveInvalid(message)
         }
+
+        ensureSignedSessionConfigured(for: ext, store: store)
 
         let baseName = sanitizedFileName("\(candidate.artist) - \(candidate.title)")
         let outputURL = uniqueDestinationURL(
