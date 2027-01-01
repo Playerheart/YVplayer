@@ -208,19 +208,27 @@ final class TrackLibraryStore: ObservableObject {
                 relPath = url.lastPathComponent
             }
 
-            if let existing = existingByPath[relPath] {
+            let attrs = try? fm.attributesOfItem(atPath: url.path)
+            let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+
+            if let existing = existingByPath[relPath],
+               existing.fileSizeBytes == size,
+               existing.duration > 0,
+               existing.album != "Неизвестный альбом",
+               existing.artist != "Локальный файл" {
                 updatedTracks.append(existing)
                 continue
             }
 
             let folder = (relPath as NSString).deletingLastPathComponent
-            let attrs = try? fm.attributesOfItem(atPath: url.path)
-            let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
             let audioInfo = inspectAudioFile(at: url)
             let meta = await extractMetadata(from: url)
 
+            let existingID = existingByPath[relPath]?.id ?? UUID()
+            let existingAddedAt = existingByPath[relPath]?.addedAt ?? Date()
+
             let item = TrackItem(
-                id: UUID(),
+                id: existingID,
                 fileName: url.lastPathComponent,
                 relativePath: relPath,
                 folderPath: folder,
@@ -232,10 +240,12 @@ final class TrackLibraryStore: ObservableObject {
                 sampleRate: audioInfo.sampleRate,
                 channelCount: audioInfo.channels,
                 duration: audioInfo.duration,
-                addedAt: Date()
+                addedAt: existingAddedAt
             )
             updatedTracks.append(item)
-            addedCount += 1
+            if existingByPath[relPath] == nil {
+                addedCount += 1
+            }
         }
 
         updatedTracks.sort { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
@@ -420,13 +430,15 @@ final class TrackLibraryStore: ObservableObject {
         var artist: String?
         var album: String?
         for item in metadata {
-            guard let key = item.commonKey else { continue }
-            if key == .commonKeyTitle {
-                title = try? await item.load(.stringValue)
-            } else if key == .commonKeyArtist {
-                artist = try? await item.load(.stringValue)
-            } else if key == .commonKeyAlbumName {
-                album = try? await item.load(.stringValue)
+            if item.commonKey == .commonKeyTitle || item.identifier == .commonIdentifierTitle {
+                let value = (try? await item.load(.stringValue))?.trimmingCharacters(in: .whitespacesAndNewlines)
+                if let value, !value.isEmpty { title = value }
+            } else if item.commonKey == .commonKeyArtist || item.identifier == .commonIdentifierArtist {
+                let value = (try? await item.load(.stringValue))?.trimmingCharacters(in: .whitespacesAndNewlines)
+                if let value, !value.isEmpty { artist = value }
+            } else if item.commonKey == .commonKeyAlbumName || item.identifier == .commonIdentifierAlbumName {
+                let value = (try? await item.load(.stringValue))?.trimmingCharacters(in: .whitespacesAndNewlines)
+                if let value, !value.isEmpty { album = value }
             }
         }
         return (title, artist, album)
