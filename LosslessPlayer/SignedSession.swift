@@ -68,6 +68,57 @@ private func describeNetworkError(_ error: Error, method: String, urlString: Str
     return "\(ns.localizedDescription) [domain=\(ns.domain), code=\(ns.code), method=\(method), url=\(failingURL)]"
 }
 
+// MARK: - URLSession Delegate (diagnostics for -1103)
+
+private final class SignedSessionURLSessionDelegate: NSObject, URLSessionDataDelegate {
+    private let onLog: (@Sendable (String, String) -> Void)?
+
+    init(onLog: (@Sendable (String, String) -> Void)?) {
+        self.onLog = onLog
+        super.init()
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        if let http = response as? HTTPURLResponse {
+            let headers = http.allHeaderFields.reduce(into: [String: String]()) { partial, entry in
+                partial[String(describing: entry.key)] = String(describing: entry.value)
+            }
+            let contentLength = headers.first { $0.key.caseInsensitiveCompare("Content-Length") == .orderedSame }?.value ?? "(none)"
+            let contentEncoding = headers.first { $0.key.caseInsensitiveCompare("Content-Encoding") == .orderedSame }?.value ?? "(none)"
+            let transferEncoding = headers.first { $0.key.caseInsensitiveCompare("Transfer-Encoding") == .orderedSame }?.value ?? "(none)"
+            let expected = http.expectedContentLength
+            let countExpected = dataTask.countOfBytesExpectedToReceive
+            let urlString = http.url?.absoluteString ?? dataTask.originalRequest?.url?.absoluteString ?? "(unknown)"
+            onLog?(
+                "DEBUG",
+                "RESPONSE HEADERS \(http.statusCode) \(dataTask.originalRequest?.httpMethod ?? "GET") \(urlString) Content-Length=\(contentLength) Content-Encoding=\(contentEncoding) Transfer-Encoding=\(transferEncoding) expectedContentLength=\(expected) countOfBytesExpectedToReceive=\(countExpected)"
+            )
+        } else {
+            onLog?("DEBUG", "RESPONSE HEADERS (non-HTTP) expectedContentLength=\(response.expectedContentLength)")
+        }
+        completionHandler(.allow)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didCompleteWithError error: Error?
+    ) {
+        if let error {
+            let ns = error as NSError
+            onLog?(
+                "ERROR",
+                "TASK COMPLETED WITH ERROR [domain=\(ns.domain), code=\(ns.code)] \(ns.localizedDescription) countOfBytesReceived=\(task.countOfBytesReceived) countOfBytesExpectedToReceive=\(task.countOfBytesExpectedToReceive)"
+            )
+        }
+    }
+}
+
 // MARK: - Config & Record
 
 public struct SignedSessionEndpoints: Codable, Sendable {
@@ -529,6 +580,7 @@ public actor SignedSessionClient {
     private var blockedGeneration: String = ""
     private var issuedTicket: (id: String, handle: String, generation: String, mintBody: Data)?
     private let session: URLSession
+    private let delegate: SignedSessionURLSessionDelegate?
     private let onBootstrap: (@Sendable () async throws -> String)?
     private let onRefresh: (@Sendable () async throws -> Void)?
     private let onLog: (@Sendable (String, String) -> Void)?
@@ -536,17 +588,28 @@ public actor SignedSessionClient {
     public init(
         config: SignedSessionConfig,
         record: SignedSessionRecord = SignedSessionRecord(),
-        urlSession: URLSession = .shared,
+        urlSession: URLSession? = nil,
         onBootstrap: (@Sendable () async throws -> String)? = nil,
         onRefresh: (@Sendable () async throws -> Void)? = nil,
         onLog: (@Sendable (String, String) -> Void)? = nil
     ) {
         self.config = config
         self.record = record
-        self.session = urlSession
         self.onBootstrap = onBootstrap
         self.onRefresh = onRefresh
         self.onLog = onLog
+
+        if let urlSession {
+            self.session = urlSession
+            self.delegate = nil
+        } else {
+            let delegate = SignedSessionURLSessionDelegate(onLog: onLog)
+            let configuration = URLSessionConfiguration.default
+            configuration.timeoutIntervalForRequest = 60
+            configuration.timeoutIntervalForResource = 120
+            self.session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
+            self.delegate = delegate
+        }
     }
 
     public func updateRecord(_ newRecord: SignedSessionRecord) {
@@ -749,7 +812,7 @@ public actor SignedSessionClient {
 
             let (respData, response): (Data, URLResponse)
             do {
-                (respData, response) = try await session.data(for: request)
+                (respData, response) = try await performDataTask(request: request)
             } catch {
                 let detail = describeNetworkError(error, method: "GET", urlString: url.absoluteString)
                 onLog?("ERROR", "bootstrap failed: \(detail)")
@@ -859,7 +922,7 @@ public actor SignedSessionClient {
 
             let (respData, response): (Data, URLResponse)
             do {
-                (respData, response) = try await session.data(for: request)
+                (respData, response) = try await performDataTask(request: request)
             } catch {
                 let detail = describeNetworkError(error, method: "POST", urlString: url.absoluteString)
                 onLog?("ERROR", "exchange failed: \(detail)")
@@ -946,6 +1009,26 @@ public actor SignedSessionClient {
         }
     }
 
+    private func performDataTask(request: URLRequest) async throws -> (Data, URLResponse) {
+        let session = self.session
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<(Data, URLResponse), Error>) in
+                let task = session.dataTask(with: request) { data, response, error in
+                    if let error {
+                        continuation.resume(throwing: error)
+                    } else if let data, let response {
+                        continuation.resume(returning: (data, response))
+                    } else {
+                        continuation.resume(throwing: SignedSessionError.invalidRoute("empty response"))
+                    }
+                }
+                continuation.onTermination = { _ in task.cancel() }
+                task.resume()
+            }
+        } onCancel: {
+        }
+    }
+
     private func performSignedRequest(
         method: String,
         path: String,
@@ -1001,7 +1084,7 @@ public actor SignedSessionClient {
 
         let (data, response): (Data, URLResponse)
         do {
-            (data, response) = try await session.data(for: request)
+            (data, response) = try await performDataTask(request: request)
         } catch {
             let detail = describeNetworkError(error, method: method, urlString: url.absoluteString)
             onLog?("ERROR", "SIGNED transport error: \(detail)")
