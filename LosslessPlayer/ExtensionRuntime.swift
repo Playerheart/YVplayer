@@ -239,6 +239,20 @@ final class ExtensionRuntime: ObservableObject {
         "\(sessionRecordPrefix)\(extensionID)"
     }
 
+    nonisolated private func makeSignedSessionClient(
+        config: SignedSessionConfig,
+        record: SignedSessionRecord,
+        extensionID: String
+    ) -> SignedSessionClient {
+        SignedSessionClient(
+            config: config,
+            record: record,
+            onLog: { [weak self] level, msg in
+                self?.appendLog(level: level, category: "SESSION:\(extensionID)", message: msg)
+            }
+        )
+    }
+
     private func ensureSignedSessionConfigured(for ext: InstalledExtension, store: ExtensionStore?) {
         guard signedSessionConfig(for: ext.id) == nil,
               let config = store?.readSignedSessionConfig(for: ext) else {
@@ -250,7 +264,7 @@ final class ExtensionRuntime: ObservableObject {
     func configureSignedSession(_ config: SignedSessionConfig, for extensionID: String) {
         saveSignedSessionConfig(config, for: extensionID)
         let record = Self.loadSignedSessionRecord(for: extensionID)
-        let client = SignedSessionClient(config: config, record: record)
+        let client = makeSignedSessionClient(config: config, record: record, extensionID: extensionID)
         sessionLock.withLock {
             signedSessionClients[extensionID] = client
         }
@@ -402,7 +416,7 @@ final class ExtensionRuntime: ObservableObject {
             return nil
         }
         let record = Self.loadSignedSessionRecord(for: extensionID)
-        let client = SignedSessionClient(config: config, record: record)
+        let client = makeSignedSessionClient(config: config, record: record, extensionID: extensionID)
         sessionLock.withLock {
             signedSessionClients[extensionID] = client
         }
@@ -1470,7 +1484,7 @@ final class ExtensionRuntime: ObservableObject {
                 let config = try JSONDecoder().decode(SignedSessionConfig.self, from: data)
                 self.saveSignedSessionConfig(config, for: extensionID)
                 let record = Self.loadSignedSessionRecord(for: extensionID)
-                let client = SignedSessionClient(config: config, record: record)
+                let client = self.makeSignedSessionClient(config: config, record: record, extensionID: extensionID)
                 self.sessionLock.withLock {
                     self.signedSessionClients[extensionID] = client
                 }
@@ -1634,6 +1648,7 @@ final class ExtensionRuntime: ObservableObject {
                         "statusCode": res.statusCode,
                         "status": res.statusCode,
                         "ok": res.ok,
+                        "requestURL": res.requestURL,
                         "url": res.url,
                         "body": res.body,
                         "headers": res.headers,
@@ -1653,7 +1668,7 @@ final class ExtensionRuntime: ObservableObject {
                     self.appendLog(
                         level: res.ok ? "INFO" : "ERROR",
                         category: "SESSION:\(extensionID)",
-                        message: "SIGNED RESPONSE \(res.statusCode) \(method.uppercased()) \(path) (\(elapsedMs) ms)\nResBody (\(res.body.count) chars): \(preview)"
+                        message: "SIGNED RESPONSE \(res.statusCode) \(method.uppercased()) \(res.requestURL) (\(elapsedMs) ms)\nResBody (\(res.body.count) chars): \(preview)"
                     )
                 } catch SignedSessionError.verificationRequired(let authURL) {
                     let cb = client.config.callbackUrl
@@ -2352,20 +2367,25 @@ private enum ALACConverterBridge {
                 }
             }
 
-            writerInput.requestMediaDataWhenReady(on: queue) {
+            nonisolated(unsafe) let safeWriterInput = writerInput
+            nonisolated(unsafe) let safeReaderOutput = readerOutput
+            nonisolated(unsafe) let safeWriter = writer
+            nonisolated(unsafe) let safeReader = reader
+
+            safeWriterInput.requestMediaDataWhenReady(on: queue) {
                 let alreadyDone = lock.withLock { didFinish }
                 if alreadyDone { return }
 
-                while writerInput.isReadyForMoreMediaData {
-                    if let sampleBuffer = readerOutput.copyNextSampleBuffer() {
+                while safeWriterInput.isReadyForMoreMediaData {
+                    if let sampleBuffer = safeReaderOutput.copyNextSampleBuffer() {
                         sampleCount += 1
-                        if !writerInput.append(sampleBuffer) {
-                            let writerErr = writer.error?.localizedDescription ?? "unknown"
-                            let readerErr = reader.error?.localizedDescription ?? "none"
-                            log("ERROR", "writerInput.append() failed на сэмпле #\(sampleCount): writerStatus=\(writer.status.rawValue), writerErr=\(writerErr), readerStatus=\(reader.status.rawValue), readerErr=\(readerErr)")
-                            reader.cancelReading()
-                            writer.cancelWriting()
-                            complete(.failure(writer.error ?? ExtensionError.fileWriteFailed("Ошибка записи ALAC-сэмпла.")))
+                        if !safeWriterInput.append(sampleBuffer) {
+                            let writerErr = safeWriter.error?.localizedDescription ?? "unknown"
+                            let readerErr = safeReader.error?.localizedDescription ?? "none"
+                            log("ERROR", "writerInput.append() failed на сэмпле #\(sampleCount): writerStatus=\(safeWriter.status.rawValue), writerErr=\(writerErr), readerStatus=\(safeReader.status.rawValue), readerErr=\(readerErr)")
+                            safeReader.cancelReading()
+                            safeWriter.cancelWriting()
+                            complete(.failure(safeWriter.error ?? ExtensionError.fileWriteFailed("Ошибка записи ALAC-сэмпла.")))
                             return
                         }
                     } else {
@@ -2375,21 +2395,21 @@ private enum ALACConverterBridge {
                         }
                         if !shouldMark { return }
 
-                        writerInput.markAsFinished()
-                        let readerStatus = reader.status
-                        let readerError = reader.error
-                        log("INFO", "Чтение завершено: samples=\(sampleCount), readerStatus=\(readerStatus.rawValue), writerStatus=\(writer.status.rawValue). Вызов finishWriting()...")
+                        safeWriterInput.markAsFinished()
+                        let readerStatus = safeReader.status
+                        let readerError = safeReader.error
+                        log("INFO", "Чтение завершено: samples=\(sampleCount), readerStatus=\(readerStatus.rawValue), writerStatus=\(safeWriter.status.rawValue). Вызов finishWriting()...")
 
-                        writer.finishWriting {
+                        safeWriter.finishWriting {
                             if readerStatus == .failed {
                                 log("ERROR", "reader failed после чтения: \(readerError?.localizedDescription ?? "unknown")")
                                 complete(.failure(readerError ?? ExtensionError.fileWriteFailed("Ошибка чтения исходного аудио.")))
-                            } else if writer.status == .completed {
+                            } else if safeWriter.status == .completed {
                                 log("INFO", "writer.finishWriting() completed, записано сэмплов: \(sampleCount)")
                                 complete(.success(()))
                             } else {
-                                log("ERROR", "writer.finishWriting() failed: status=\(writer.status.rawValue), error=\(writer.error?.localizedDescription ?? "unknown")")
-                                complete(.failure(writer.error ?? ExtensionError.fileWriteFailed("Не удалось завершить запись ALAC.")))
+                                log("ERROR", "writer.finishWriting() failed: status=\(safeWriter.status.rawValue), error=\(safeWriter.error?.localizedDescription ?? "unknown")")
+                                complete(.failure(safeWriter.error ?? ExtensionError.fileWriteFailed("Не удалось завершить запись ALAC.")))
                             }
                         }
                         return
