@@ -919,11 +919,14 @@ final class ExtensionRuntime: ObservableObject {
         }
 
         let signedSessionAvailable: @convention(block) () -> Bool = { [weak self] in
-            self?.getOrCreateSignedSessionClient(for: extensionID) != nil
+            let available = self?.getOrCreateSignedSessionClient(for: extensionID) != nil
+            self?.appendLog(level: "DEBUG", category: "SESSION:\(extensionID)", message: "isAvailable() -> \(available)")
+            return available
         }
 
         let signedSessionStatus: @convention(block) () -> String = { [weak self] in
             guard let self, let client = self.getOrCreateSignedSessionClient(for: extensionID) else {
+                self?.appendLog(level: "ERROR", category: "SESSION:\(extensionID)", message: "status() -> client is nil")
                 return Self.encodeJSON(["authenticated": false, "verification_required": false, "error": "signed session runtime is not available"])
             }
             let sem = DispatchSemaphore(value: 0)
@@ -944,11 +947,13 @@ final class ExtensionRuntime: ObservableObject {
                 sem.signal()
             }
             _ = sem.wait(timeout: .now() + 5)
+            self.appendLog(level: "DEBUG", category: "SESSION:\(extensionID)", message: "status() -> \(result)")
             return result
         }
 
         let signedSessionPreflight: @convention(block) () -> String = { [weak self] in
             guard let self, let client = self.getOrCreateSignedSessionClient(for: extensionID) else {
+                self?.appendLog(level: "ERROR", category: "SESSION:\(extensionID)", message: "preflight() -> client is nil")
                 return Self.encodeJSON(["ok": false, "error": "signed session runtime is not available"])
             }
             let sem = DispatchSemaphore(value: 0)
@@ -976,11 +981,13 @@ final class ExtensionRuntime: ObservableObject {
                 sem.signal()
             }
             _ = sem.wait(timeout: .now() + 30)
+            self.appendLog(level: "DEBUG", category: "SESSION:\(extensionID)", message: "preflight() -> \(result)")
             return result
         }
 
         let signedSessionCompleteGrant: @convention(block) (String) -> String = { [weak self] grant in
             guard let self, let client = self.getOrCreateSignedSessionClient(for: extensionID) else {
+                self?.appendLog(level: "ERROR", category: "SESSION:\(extensionID)", message: "completeGrant() -> client is nil")
                 return Self.encodeJSON(["ok": false, "error": "signed session runtime is not available"])
             }
             let sem = DispatchSemaphore(value: 0)
@@ -1000,11 +1007,13 @@ final class ExtensionRuntime: ObservableObject {
                 sem.signal()
             }
             _ = sem.wait(timeout: .now() + 35)
+            self.appendLog(level: "DEBUG", category: "SESSION:\(extensionID)", message: "completeGrant() -> \(result)")
             return result
         }
 
         let signedSessionClear: @convention(block) () -> String = { [weak self] in
             guard let self, let client = self.getOrCreateSignedSessionClient(for: extensionID) else {
+                self?.appendLog(level: "DEBUG", category: "SESSION:\(extensionID)", message: "clear() -> client is nil")
                 return Self.encodeJSON(["ok": true])
             }
             let sem = DispatchSemaphore(value: 0)
@@ -1019,11 +1028,13 @@ final class ExtensionRuntime: ObservableObject {
                 sem.signal()
             }
             _ = sem.wait(timeout: .now() + 5)
+            self.appendLog(level: "DEBUG", category: "SESSION:\(extensionID)", message: "clear() -> ok")
             return Self.encodeJSON(["ok": true])
         }
 
         let signedSessionFetch: @convention(block) (String, String, String?, String?) -> String = { [weak self] method, path, body, headersJSON in
             guard let self, let client = self.getOrCreateSignedSessionClient(for: extensionID) else {
+                self?.appendLog(level: "ERROR", category: "SESSION:\(extensionID)", message: "fetch(\(method) \(path)) -> client is nil")
                 return Self.encodeJSON(["statusCode": 0, "status": 0, "ok": false, "body": "", "error": "signed session runtime is not available"])
             }
 
