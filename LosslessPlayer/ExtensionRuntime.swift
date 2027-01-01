@@ -8,10 +8,85 @@ final class ExtensionRuntime: ObservableObject {
     @Published private(set) var isSearching = false
     @Published private(set) var downloadingCandidateIDs: Set<String> = []
     @Published var lastStatus: String?
+    @Published private(set) var debugLogEntries: [String] = []
+    @Published private(set) var lastSavedLogURL: URL?
 
     private let fm = FileManager.default
     private let workerQueue = DispatchQueue(label: "losslessplayer.extension.runtime", qos: .userInitiated)
     private var lastSearchExtensions: [String: InstalledExtension] = [:]
+
+    private let logLock = NSLock()
+    private var rawLogEntries: [String] = []
+    private let maxLogEntries = 2000
+    private let maxBodyLogLength = 8000
+
+    private static let logTimestampFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
+        return f
+    }()
+
+    private static let fileNameDateFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd_HH-mm-ss"
+        return f
+    }()
+
+    func clearDebugLog() {
+        logLock.lock()
+        rawLogEntries.removeAll()
+        logLock.unlock()
+        debugLogEntries.removeAll()
+        lastSavedLogURL = nil
+    }
+
+    func debugLogText() -> String {
+        logLock.lock()
+        let snapshot = rawLogEntries
+        logLock.unlock()
+        return snapshot.joined(separator: "\n")
+    }
+
+    func saveDebugLogToFile() throws -> URL {
+        let docsURL = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let logsDir = docsURL.appendingPathComponent("Logs", isDirectory: true)
+        if !fm.fileExists(atPath: logsDir.path) {
+            try fm.createDirectory(at: logsDir, withIntermediateDirectories: true)
+        }
+
+        let stamp = Self.fileNameDateFormatter.string(from: Date())
+        let fileURL = logsDir.appendingPathComponent("extension_log_\(stamp).txt")
+        let content = debugLogText()
+        let body = content.isEmpty ? "[\(Self.logTimestampFormatter.string(from: Date()))] [INFO] Журнал пуст.\n" : content + "\n"
+        try body.write(to: fileURL, atomically: true, encoding: .utf8)
+        lastSavedLogURL = fileURL
+        appendLog(level: "INFO", category: "LOG", message: "Лог сохранён: \(fileURL.path)")
+        return fileURL
+    }
+
+    nonisolated private func appendLog(level: String, category: String, message: String) {
+        let stamp = Self.logTimestampFormatter.string(from: Date())
+        let line = "[\(stamp)] [\(level)] [\(category)] \(message)"
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.logLock.lock()
+            self.rawLogEntries.append(line)
+            if self.rawLogEntries.count > self.maxLogEntries {
+                self.rawLogEntries.removeFirst(self.rawLogEntries.count - self.maxLogEntries)
+            }
+            let updated = self.rawLogEntries
+            self.logLock.unlock()
+            self.debugLogEntries = updated
+        }
+    }
+
+    nonisolated private func truncateForLog(_ text: String, limit: Int = 8000) -> String {
+        if text.count <= limit { return text }
+        let prefix = text.prefix(limit)
+        return "\(prefix)\n... [truncated, total \(text.count) chars]"
+    }
 
     func search(
         query: String,
@@ -25,6 +100,7 @@ final class ExtensionRuntime: ObservableObject {
 
         isSearching = true
         lastStatus = nil
+        appendLog(level: "INFO", category: "SEARCH", message: "Старт поиска query=\"\(trimmed)\", плагинов: \(extensions.map(\.id).joined(separator: ", "))")
 
         var allResults: [RemoteTrackCandidate] = []
         var failedCount = 0
@@ -32,16 +108,19 @@ final class ExtensionRuntime: ObservableObject {
         for ext in extensions {
             guard let script = store.readEntryScript(for: ext), !script.isEmpty else {
                 failedCount += 1
+                appendLog(level: "ERROR", category: ext.id, message: "Не удалось прочитать JS-скрипт плагина.")
                 continue
             }
             lastSearchExtensions[ext.id] = ext
 
             do {
                 let items = try await executeSearch(query: trimmed, script: script, ext: ext)
+                appendLog(level: "INFO", category: ext.id, message: "Поиск завершён, получено кандидатов: \(items.count)")
                 allResults.append(contentsOf: items)
             } catch {
                 failedCount += 1
                 lastStatus = "Ошибка \(ext.displayName): \(error.localizedDescription)"
+                appendLog(level: "ERROR", category: ext.id, message: "Ошибка поиска: \(error.localizedDescription)")
             }
         }
 
@@ -63,6 +142,12 @@ final class ExtensionRuntime: ObservableObject {
         downloadingCandidateIDs.insert(candidate.id)
         defer { downloadingCandidateIDs.remove(candidate.id) }
 
+        appendLog(
+            level: "INFO",
+            category: "DOWNLOAD",
+            message: "Старт загрузки id=\(candidate.id), ext=\(candidate.extensionID), title=\"\(candidate.title)\", artist=\"\(candidate.artist)\", target=\"\(candidate.downloadURL)\", dir=\"\(tracksDirectory.path)\""
+        )
+
         if !fm.fileExists(atPath: tracksDirectory.path) {
             try fm.createDirectory(at: tracksDirectory, withIntermediateDirectories: true)
         }
@@ -75,13 +160,16 @@ final class ExtensionRuntime: ObservableObject {
                 to: tracksDirectory
             )
             lastStatus = "Сохранено: \(saved.lastPathComponent)"
+            appendLog(level: "INFO", category: "DOWNLOAD", message: "Прямое сохранение завершено: \(saved.path)")
             return saved
         }
 
         let ext = store?.installedExtension(id: candidate.extensionID)
             ?? lastSearchExtensions[candidate.extensionID]
         guard let ext, let script = store?.readEntryScript(for: ext), !script.isEmpty else {
-            throw ExtensionError.archiveInvalid("Скрипт плагина «\(candidate.extensionID)» недоступен.")
+            let message = "Скрипт плагина «\(candidate.extensionID)» недоступен."
+            appendLog(level: "ERROR", category: "DOWNLOAD", message: message)
+            throw ExtensionError.archiveInvalid(message)
         }
 
         let baseName = sanitizedFileName("\(candidate.artist) - \(candidate.title)")
@@ -102,6 +190,7 @@ final class ExtensionRuntime: ObservableObject {
 
         let savedURL = URL(fileURLWithPath: savedPath)
         lastStatus = "Сохранено: \(savedURL.lastPathComponent)"
+        appendLog(level: "INFO", category: "DOWNLOAD", message: "Сохранено плагином: \(savedURL.path)")
         return savedURL
     }
 
@@ -114,11 +203,24 @@ final class ExtensionRuntime: ObservableObject {
         request.setValue("LosslessPlayer/1.0", forHTTPHeaderField: "User-Agent")
         candidate.headers?.forEach { request.setValue($0.value, forHTTPHeaderField: $0.key) }
 
+        appendLog(
+            level: "INFO",
+            category: "HTTP-DIRECT",
+            message: "REQUEST GET \(url.absoluteString)\nHeaders: \(Self.encodeJSON(request.allHTTPHeaderFields ?? [:]))"
+        )
+
         let (tempURL, response) = try await URLSession.shared.download(for: request)
         defer { try? fm.removeItem(at: tempURL) }
 
-        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-            throw ExtensionError.badHTTPStatus(http.statusCode)
+        if let http = response as? HTTPURLResponse {
+            appendLog(
+                level: "INFO",
+                category: "HTTP-DIRECT",
+                message: "RESPONSE \(http.statusCode) \(url.absoluteString)\nHeaders: \(Self.encodeJSON(Self.stringifyHeaders(http.allHeaderFields)))"
+            )
+            if !(200...299).contains(http.statusCode) {
+                throw ExtensionError.badHTTPStatus(http.statusCode)
+            }
         }
 
         let fileExt = resolvedFileExtension(for: candidate, response: response, sourceURL: url)
@@ -134,7 +236,11 @@ final class ExtensionRuntime: ObservableObject {
         ext: InstalledExtension
     ) async throws -> [RemoteTrackCandidate] {
         try await withCheckedThrowingContinuation { continuation in
-            workerQueue.async {
+            workerQueue.async { [weak self] in
+                guard let self else {
+                    continuation.resume(returning: [])
+                    return
+                }
                 guard let context = JSContext() else {
                     continuation.resume(returning: [])
                     return
@@ -142,7 +248,9 @@ final class ExtensionRuntime: ObservableObject {
 
                 var jsErrorMessage: String?
                 context.exceptionHandler = { _, exception in
-                    jsErrorMessage = exception?.toString()
+                    let msg = exception?.toString() ?? "Unknown JS exception"
+                    jsErrorMessage = msg
+                    self.appendLog(level: "ERROR", category: "JS:\(ext.id)", message: "EXCEPTION: \(msg)")
                 }
 
                 self.installHostBridge(into: context, extensionID: ext.id)
@@ -157,7 +265,7 @@ final class ExtensionRuntime: ObservableObject {
                 (function() {
                     var ext = globalThis.__registeredExtension;
                     if (ext && typeof ext.initialize === 'function') {
-                        try { ext.initialize({}); } catch (e) {}
+                        try { ext.initialize({}); } catch (e) { log.error("initialize failed: " + e); }
                     }
                 })();
                 """)
@@ -185,6 +293,11 @@ final class ExtensionRuntime: ObservableObject {
                    jsonString != "null",
                    jsonString != "undefined",
                    let data = jsonString.data(using: .utf8) {
+                    self.appendLog(
+                        level: "DEBUG",
+                        category: "JS:\(ext.id)",
+                        message: "searchTracks RAW RESULT: \(self.truncateForLog(jsonString))"
+                    )
                     let parsed = Self.parseCandidates(from: data, extensionID: ext.id)
                     continuation.resume(returning: parsed)
                     return
@@ -208,7 +321,11 @@ final class ExtensionRuntime: ObservableObject {
         ext: InstalledExtension
     ) async throws -> String {
         try await withCheckedThrowingContinuation { continuation in
-            workerQueue.async {
+            workerQueue.async { [weak self] in
+                guard let self else {
+                    continuation.resume(throwing: ExtensionError.archiveInvalid("Runtime released."))
+                    return
+                }
                 guard let context = JSContext() else {
                     continuation.resume(throwing: ExtensionError.archiveInvalid("Не удалось создать JSContext."))
                     return
@@ -216,7 +333,9 @@ final class ExtensionRuntime: ObservableObject {
 
                 var jsErrorMessage: String?
                 context.exceptionHandler = { _, exception in
-                    jsErrorMessage = exception?.toString()
+                    let msg = exception?.toString() ?? "Unknown JS exception"
+                    jsErrorMessage = msg
+                    self.appendLog(level: "ERROR", category: "JS:\(ext.id)", message: "EXCEPTION: \(msg)")
                 }
 
                 self.installHostBridge(into: context, extensionID: ext.id)
@@ -231,22 +350,36 @@ final class ExtensionRuntime: ObservableObject {
                 let escapedQuality = Self.jsonLiteral(quality)
                 let escapedPath = Self.jsonLiteral(outputPath)
 
+                self.appendLog(
+                    level: "INFO",
+                    category: "JS:\(ext.id)",
+                    message: "CALL download(trackID=\(escapedID), quality=\(escapedQuality), outputPath=\(escapedPath))"
+                )
+
                 let invocation = """
                 (function() {
                     var ext = globalThis.__registeredExtension;
                     if (ext && typeof ext.initialize === 'function') {
-                        try { ext.initialize({}); } catch (e) {}
+                        try { ext.initialize({}); } catch (e) { log.error("initialize failed: " + e); }
                     }
                     if (!ext || typeof ext.download !== 'function') {
                         return JSON.stringify({ success: false, error_message: "Плагин не реализует метод download()." });
                     }
-                    var res = ext.download(\(escapedID), \(escapedQuality), \(escapedPath), function() {}, { allowFallback: true });
+                    var res = ext.download(\(escapedID), \(escapedQuality), \(escapedPath), function(p) {
+                        log.debug("download progress: " + p + "%");
+                    }, { allowFallback: true });
                     return JSON.stringify(res || { success: false, error_message: "Пустой ответ от download()." });
                 })();
                 """
 
-                guard let raw = context.evaluateScript(invocation)?.toString(),
-                      let data = raw.data(using: .utf8),
+                let raw = context.evaluateScript(invocation)?.toString() ?? ""
+                self.appendLog(
+                    level: "INFO",
+                    category: "JS:\(ext.id)",
+                    message: "download() RAW RESULT: \(self.truncateForLog(raw))"
+                )
+
+                guard let data = raw.data(using: .utf8),
                       let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
                     continuation.resume(throwing: ExtensionError.archiveInvalid(jsErrorMessage ?? "Не удалось разобрать ответ плагина."))
                     return
@@ -265,6 +398,7 @@ final class ExtensionRuntime: ObservableObject {
 
     private func installHostBridge(into context: JSContext, extensionID: String) {
         let storagePrefix = "losslessplayer.ext.storage.\(extensionID)."
+        let bodyLimit = maxBodyLogLength
 
         context.evaluateScript("""
         globalThis.__registeredExtension = null;
@@ -292,24 +426,45 @@ final class ExtensionRuntime: ObservableObject {
         }
         context.setObject(atob, forKeyedSubscript: "atob" as NSString)
 
-        let noopLog: @convention(block) (String) -> Void = { _ in }
-        let logObj = JSValue(newObjectIn: context)
-        for level in ["info", "warn", "error", "debug"] {
-            logObj?.setObject(noopLog, forKeyedSubscript: level as NSString)
+        let logBridge: @convention(block) (String, String) -> Void = { [weak self] level, message in
+            self?.appendLog(level: level.uppercased(), category: "JS:\(extensionID)", message: message)
         }
-        context.setObject(logObj, forKeyedSubscript: "log" as NSString)
+        context.setObject(logBridge, forKeyedSubscript: "__logBridge" as NSString)
+        context.evaluateScript("""
+        function __formatLogArgs(args) {
+            var out = [];
+            for (var i = 0; i < args.length; i++) {
+                var item = args[i];
+                if (typeof item === 'string') { out.push(item); }
+                else {
+                    try { out.push(JSON.stringify(item)); }
+                    catch (e) { out.push(String(item)); }
+                }
+            }
+            return out.join(' ');
+        }
+        var log = {
+            info: function() { __logBridge("INFO", __formatLogArgs(arguments)); },
+            warn: function() { __logBridge("WARN", __formatLogArgs(arguments)); },
+            error: function() { __logBridge("ERROR", __formatLogArgs(arguments)); },
+            debug: function() { __logBridge("DEBUG", __formatLogArgs(arguments)); }
+        };
+        var console = {
+            log: function() { __logBridge("INFO", __formatLogArgs(arguments)); },
+            warn: function() { __logBridge("WARN", __formatLogArgs(arguments)); },
+            error: function() { __logBridge("ERROR", __formatLogArgs(arguments)); },
+            debug: function() { __logBridge("DEBUG", __formatLogArgs(arguments)); }
+        };
+        """)
 
-        let consoleObj = JSValue(newObjectIn: context)
-        for level in ["log", "warn", "error", "debug"] {
-            consoleObj?.setObject(noopLog, forKeyedSubscript: level as NSString)
+        let storageGet: @convention(block) (String) -> String? = { [weak self] key in
+            let value = UserDefaults.standard.string(forKey: storagePrefix + key)
+            self?.appendLog(level: "DEBUG", category: "STORAGE:\(extensionID)", message: "GET \"\(key)\" -> \(value != nil ? "(\(value!.count) chars)" : "nil")")
+            return value
         }
-        context.setObject(consoleObj, forKeyedSubscript: "console" as NSString)
-
-        let storageGet: @convention(block) (String) -> String? = { key in
-            UserDefaults.standard.string(forKey: storagePrefix + key)
-        }
-        let storageSet: @convention(block) (String, String) -> Void = { key, value in
+        let storageSet: @convention(block) (String, String) -> Void = { [weak self] key, value in
             UserDefaults.standard.set(value, forKey: storagePrefix + key)
+            self?.appendLog(level: "DEBUG", category: "STORAGE:\(extensionID)", message: "SET \"\(key)\" (\(value.count) chars)")
         }
         context.setObject(storageGet, forKeyedSubscript: "__storageGet" as NSString)
         context.setObject(storageSet, forKeyedSubscript: "__storageSet" as NSString)
@@ -350,9 +505,10 @@ final class ExtensionRuntime: ObservableObject {
         };
         """)
 
-        let httpRequest: @convention(block) (String, String, String?, String?) -> String = { method, urlString, body, headersJSON in
+        let httpRequest: @convention(block) (String, String, String?, String?) -> String = { [weak self] method, urlString, body, headersJSON in
             guard let url = URL(string: urlString),
                   url.scheme == "https" || url.scheme == "http" else {
+                self?.appendLog(level: "ERROR", category: "HTTP:\(extensionID)", message: "INVALID URL: \(method) \(urlString)")
                 return Self.encodeJSON(["statusCode": 0, "body": "", "error": "Invalid URL"])
             }
 
@@ -370,6 +526,15 @@ final class ExtensionRuntime: ObservableObject {
                 request.httpBody = body.data(using: .utf8)
             }
 
+            let reqHeadersStr = headersJSON ?? "{}"
+            let reqBodyStr = body.map { self?.truncateForLog($0, limit: bodyLimit) ?? $0 } ?? ""
+            self?.appendLog(
+                level: "INFO",
+                category: "HTTP:\(extensionID)",
+                message: "REQUEST \(method) \(urlString)\nReqHeaders: \(reqHeadersStr)\(reqBodyStr.isEmpty ? "" : "\nReqBody: \(reqBodyStr)")"
+            )
+
+            let start = Date()
             let semaphore = DispatchSemaphore(value: 0)
             var statusCode = 0
             var bodyString = ""
@@ -382,9 +547,7 @@ final class ExtensionRuntime: ObservableObject {
                 }
                 if let http = response as? HTTPURLResponse {
                     statusCode = http.statusCode
-                    for (k, v) in http.allHeaderFields {
-                        responseHeaders[String(describing: k)] = String(describing: v)
-                    }
+                    responseHeaders = Self.stringifyHeaders(http.allHeaderFields)
                 }
                 if let data {
                     bodyString = String(data: data, encoding: .utf8) ?? ""
@@ -392,7 +555,19 @@ final class ExtensionRuntime: ObservableObject {
                 semaphore.signal()
             }
             task.resume()
-            _ = semaphore.wait(timeout: .now() + 25)
+            let waitResult = semaphore.wait(timeout: .now() + 25)
+            let elapsedMs = Int(Date().timeIntervalSince(start) * 1000)
+
+            if waitResult == .timedOut {
+                errorText = "Request timed out after 25s"
+            }
+
+            let resBodyPreview = self?.truncateForLog(bodyString, limit: bodyLimit) ?? bodyString
+            self?.appendLog(
+                level: (errorText != nil || statusCode >= 400) ? "ERROR" : "INFO",
+                category: "HTTP:\(extensionID)",
+                message: "RESPONSE \(statusCode) \(method) \(urlString) (\(elapsedMs) ms)\(errorText != nil ? "\nError: \(errorText!)" : "")\nResHeaders: \(Self.encodeJSON(responseHeaders))\nResBody (\(bodyString.count) chars): \(resBodyPreview)"
+            )
 
             var payload: [String: Any] = [
                 "statusCode": statusCode,
@@ -417,14 +592,22 @@ final class ExtensionRuntime: ObservableObject {
         let fileExists: @convention(block) (String) -> Bool = { path in
             FileManager.default.fileExists(atPath: path)
         }
-        let fileDelete: @convention(block) (String) -> Bool = { path in
-            (try? FileManager.default.removeItem(atPath: path)) != nil
+        let fileDelete: @convention(block) (String) -> Bool = { [weak self] path in
+            let ok = (try? FileManager.default.removeItem(atPath: path)) != nil
+            self?.appendLog(level: "DEBUG", category: "FILE:\(extensionID)", message: "DELETE \(path) -> \(ok)")
+            return ok
         }
-        let fileDownload: @convention(block) (String, String, String?) -> String = { urlString, outputPath, headersJSON in
-            Self.syncDownloadFile(urlString: urlString, outputPath: outputPath, headersJSON: headersJSON)
+        let fileDownload: @convention(block) (String, String, String?) -> String = { [weak self] urlString, outputPath, headersJSON in
+            self?.appendLog(level: "INFO", category: "FILE:\(extensionID)", message: "DOWNLOAD START \(urlString) -> \(outputPath)\nHeaders: \(headersJSON ?? "{}")")
+            let result = Self.syncDownloadFile(urlString: urlString, outputPath: outputPath, headersJSON: headersJSON)
+            self?.appendLog(level: "INFO", category: "FILE:\(extensionID)", message: "DOWNLOAD END -> \(result)")
+            return result
         }
-        let fileDownloadSegments: @convention(block) (String, String, String?) -> String = { urlsJSON, outputPath, headersJSON in
-            Self.syncDownloadSegments(urlsJSON: urlsJSON, outputPath: outputPath, headersJSON: headersJSON)
+        let fileDownloadSegments: @convention(block) (String, String, String?) -> String = { [weak self] urlsJSON, outputPath, headersJSON in
+            self?.appendLog(level: "INFO", category: "FILE:\(extensionID)", message: "DOWNLOAD SEGMENTS START -> \(outputPath)\nHeaders: \(headersJSON ?? "{}")")
+            let result = Self.syncDownloadSegments(urlsJSON: urlsJSON, outputPath: outputPath, headersJSON: headersJSON)
+            self?.appendLog(level: "INFO", category: "FILE:\(extensionID)", message: "DOWNLOAD SEGMENTS END -> \(result)")
+            return result
         }
         context.setObject(fileExists, forKeyedSubscript: "__fileExists" as NSString)
         context.setObject(fileDelete, forKeyedSubscript: "__fileDelete" as NSString)
@@ -493,14 +676,15 @@ final class ExtensionRuntime: ObservableObject {
         guard errMsg == nil, (200...299).contains(status), let downloadedTemp else {
             if let downloadedTemp { try? FileManager.default.removeItem(at: downloadedTemp) }
             let type = (status == 401 || status == 403) ? "expired_stream" : "download_error"
-            return encodeJSON(["success": false, "error": errMsg ?? "HTTP \(status)", "error_type": type])
+            return encodeJSON(["success": false, "error": errMsg ?? "HTTP \(status)", "error_type": type, "statusCode": status])
         }
 
         let dest = URL(fileURLWithPath: outputPath)
         try? FileManager.default.removeItem(at: dest)
         do {
             try FileManager.default.moveItem(at: downloadedTemp, to: dest)
-            return encodeJSON(["success": true])
+            let size = (try? FileManager.default.attributesOfItem(atPath: outputPath)[.size] as? Int64) ?? 0
+            return encodeJSON(["success": true, "bytes": size, "statusCode": status])
         } catch {
             try? FileManager.default.removeItem(at: downloadedTemp)
             return encodeJSON(["success": false, "error": error.localizedDescription, "error_type": "download_error"])
@@ -531,6 +715,7 @@ final class ExtensionRuntime: ObservableObject {
         }
         defer { try? handle.close() }
 
+        var totalBytes: Int64 = 0
         for uStr in urlStrings {
             guard let url = URL(string: uStr) else {
                 try? FileManager.default.removeItem(at: dest)
@@ -555,11 +740,12 @@ final class ExtensionRuntime: ObservableObject {
             guard errMsg == nil, (200...299).contains(status), let chunk else {
                 try? FileManager.default.removeItem(at: dest)
                 let type = (status == 401 || status == 403) ? "expired_stream" : "download_error"
-                return encodeJSON(["success": false, "error": errMsg ?? "HTTP \(status)", "error_type": type])
+                return encodeJSON(["success": false, "error": errMsg ?? "HTTP \(status)", "error_type": type, "statusCode": status])
             }
             handle.write(chunk)
+            totalBytes += Int64(chunk.count)
         }
-        return encodeJSON(["success": true])
+        return encodeJSON(["success": true, "segments": urlStrings.count, "bytes": totalBytes])
     }
 
     private static func parseCandidates(from data: Data, extensionID: String) -> [RemoteTrackCandidate] {
@@ -674,6 +860,14 @@ final class ExtensionRuntime: ObservableObject {
             index += 1
         }
         return candidate
+    }
+
+    private static func stringifyHeaders(_ raw: [AnyHashable: Any]) -> [String: String] {
+        var out: [String: String] = [:]
+        for (k, v) in raw {
+            out[String(describing: k)] = String(describing: v)
+        }
+        return out
     }
 
     private static func jsonLiteral(_ value: String) -> String {
