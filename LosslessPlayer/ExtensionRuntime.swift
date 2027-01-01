@@ -135,32 +135,43 @@ final class ExtensionRuntime: ObservableObject {
 
         guard let authURL = URL(string: challenge.authURL),
               let callbackScheme = URL(string: challenge.callbackURL)?.scheme else {
+            sessionLock.withLock {
+                _ = pendingAuthState.removeValue(forKey: extensionID)
+            }
             throw SignedSessionError.invalidRoute("Invalid verification or callback URL")
         }
 
         pendingVerificationURL = authURL
         pendingVerificationExtensionID = extensionID
 
-        let callbackURL: URL = try await withCheckedThrowingContinuation { continuation in
-            let session = ASWebAuthenticationSession(url: authURL, callbackURLScheme: callbackScheme) { [weak self] url, error in
-                Task { @MainActor in
-                    self?.activeWebAuthSession = nil
-                    if let error {
-                        continuation.resume(throwing: error)
-                    } else if let url {
-                        continuation.resume(returning: url)
-                    } else {
-                        continuation.resume(throwing: SignedSessionError.unavailableSession)
+        let callbackURL: URL
+        do {
+            callbackURL = try await withCheckedThrowingContinuation { continuation in
+                let session = ASWebAuthenticationSession(url: authURL, callbackURLScheme: callbackScheme) { [weak self] url, error in
+                    Task { @MainActor in
+                        self?.activeWebAuthSession = nil
+                        if let error {
+                            continuation.resume(throwing: error)
+                        } else if let url {
+                            continuation.resume(returning: url)
+                        } else {
+                            continuation.resume(throwing: SignedSessionError.unavailableSession)
+                        }
                     }
                 }
+                session.presentationContextProvider = webAuthContextProvider
+                session.prefersEphemeralWebBrowserSession = false
+                activeWebAuthSession = session
+                if !session.start() {
+                    activeWebAuthSession = nil
+                    continuation.resume(throwing: SignedSessionError.unavailableSession)
+                }
             }
-            session.presentationContextProvider = webAuthContextProvider
-            session.prefersEphemeralWebBrowserSession = false
-            activeWebAuthSession = session
-            if !session.start() {
-                activeWebAuthSession = nil
-                continuation.resume(throwing: SignedSessionError.unavailableSession)
+        } catch {
+            sessionLock.withLock {
+                _ = pendingAuthState.removeValue(forKey: extensionID)
             }
+            throw error
         }
 
         guard let components = URLComponents(url: callbackURL, resolvingAgainstBaseURL: false) else {
@@ -194,6 +205,16 @@ final class ExtensionRuntime: ObservableObject {
             pendingVerificationExtensionID = nil
         }
         appendLog(level: "INFO", category: "SESSION:\(extensionID)", message: "Grant exchanged, session expires_at=\(updated.expiresAt)")
+    }
+
+    nonisolated private static func extractState(from authURLString: String) -> String {
+        guard let components = URLComponents(string: authURLString),
+              let cbValue = components.queryItems?.first(where: { $0.name == "cb" })?.value,
+              let cbComponents = URLComponents(string: cbValue),
+              let state = cbComponents.queryItems?.first(where: { $0.name == "state" })?.value else {
+            return ""
+        }
+        return state
     }
 
     nonisolated private func getOrCreateSignedSessionClient(for extensionID: String) -> SignedSessionClient? {
@@ -593,7 +614,12 @@ final class ExtensionRuntime: ObservableObject {
                 }
 
                 if let jsErrorMessage {
-                    continuation.resume(throwing: ExtensionError.archiveInvalid(jsErrorMessage))
+                    if jsErrorMessage.contains("VERIFY_REQUIRED"),
+                       let authURL = self.cachedPendingAuth(for: ext.id)?.authURL {
+                        continuation.resume(throwing: SignedSessionError.verificationRequired(authURL))
+                    } else {
+                        continuation.resume(throwing: ExtensionError.fileWriteFailed(jsErrorMessage))
+                    }
                     return
                 }
 
@@ -679,8 +705,14 @@ final class ExtensionRuntime: ObservableObject {
                 if success, let filePath = dict["file_path"] as? String, !filePath.isEmpty {
                     continuation.resume(returning: filePath)
                 } else {
+                    let errorType = (dict["error_type"] as? String) ?? ""
                     let message = (dict["error_message"] as? String) ?? "Не удалось скачать трек."
-                    continuation.resume(throwing: ExtensionError.fileWriteFailed(message))
+                    if errorType == "verification_required" || message.contains("VERIFY_REQUIRED"),
+                       let authURL = self.cachedPendingAuth(for: ext.id)?.authURL {
+                        continuation.resume(throwing: SignedSessionError.verificationRequired(authURL))
+                    } else {
+                        continuation.resume(throwing: ExtensionError.fileWriteFailed(message))
+                    }
                 }
             }
         }
@@ -1090,7 +1122,8 @@ final class ExtensionRuntime: ObservableObject {
                     )
                 } catch SignedSessionError.verificationRequired(let authURL) {
                     let cb = client.config.callbackUrl
-                    self.storePendingAuth((authURL, cb, ""), for: extensionID)
+                    let extractedState = Self.extractState(from: authURL)
+                    self.storePendingAuth((authURL, cb, extractedState), for: extensionID)
                     output = Self.encodeJSON([
                         "statusCode": 428,
                         "status": 428,
