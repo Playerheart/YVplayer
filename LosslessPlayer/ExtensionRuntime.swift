@@ -45,7 +45,6 @@ final class ExtensionRuntime: ObservableObject {
 
     private let fm = FileManager.default
     private let workerQueue = DispatchQueue(label: "losslessplayer.extension.runtime", qos: .userInitiated)
-    private let previewWorkerQueue = DispatchQueue(label: "losslessplayer.extension.preview", qos: .userInitiated)
     private var lastSearchExtensions: [String: InstalledExtension] = [:]
 
     private var downloadQueue: [QueuedDownloadItem] = []
@@ -54,8 +53,8 @@ final class ExtensionRuntime: ObservableObject {
 
     private var previewPlayer: AVPlayer?
     private var previewEndObserver: NSObjectProtocol?
-    private var previewTask: Task<Void, Never>?
-    private var previewCachedURLs: [String: URL] = [:]
+    private var previewFailObserver: NSObjectProtocol?
+    private var previewStatusObservation: NSKeyValueObservation?
 
     nonisolated private let logLock = NSLock()
     nonisolated(unsafe) private var rawLogEntries: [String] = []
@@ -86,84 +85,42 @@ final class ExtensionRuntime: ObservableObject {
         return f
     }()
 
-    private var previewCacheDirectory: URL {
-        fm.temporaryDirectory.appendingPathComponent("PreviewCache", isDirectory: true)
-    }
-
-    init() {
-        try? fm.removeItem(at: previewCacheDirectory)
-    }
-
-    // MARK: - Preview (Isolated from downloads)
-
-    func cachedPreviewURL(for candidateID: String) -> URL? {
-        guard let url = previewCachedURLs[candidateID], fm.fileExists(atPath: url.path) else {
-            return nil
-        }
-        return url
-    }
+    // MARK: - Preview (Direct Streaming via preview_url)
 
     func togglePreview(for candidate: RemoteTrackCandidate, store: ExtensionStore) {
         activeStore = store
         previewError = nil
 
-        if previewCandidateID == candidate.id {
-            if isPreviewPlaying || isPreviewLoading {
-                stopPreview()
-                return
-            }
-        }
-
-        stopPreview()
-        previewCandidateID = candidate.id
-
-        if let cached = cachedPreviewURL(for: candidate.id) {
-            startPreviewPlayback(url: cached, candidateID: candidate.id)
+        if previewCandidateID == candidate.id && (isPreviewPlaying || isPreviewLoading) {
+            stopPreview()
             return
         }
 
-        isPreviewLoading = true
-        let ext = store.installedExtension(id: candidate.extensionID) ?? lastSearchExtensions[candidate.extensionID]
-        let script = ext.flatMap { store.readEntryScript(for: $0) }
-        if let ext {
-            ensureSignedSessionConfigured(for: ext, store: store)
+        stopPreview()
+
+        guard let raw = candidate.previewURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              let streamURL = URL(string: raw),
+              streamURL.scheme == "https" || streamURL.scheme == "http" else {
+            previewError = "Для этого трека нет ссылки на превью."
+            return
         }
 
-        let cacheDir = previewCacheDirectory
-        previewTask = Task { [weak self] in
-            guard let self else { return }
-            do {
-                let fileURL = try await self.fetchPreviewFile(
-                    for: candidate,
-                    ext: ext,
-                    script: script,
-                    cacheDirectory: cacheDir
-                )
-                guard !Task.isCancelled, self.previewCandidateID == candidate.id else {
-                    return
-                }
-                self.previewCachedURLs[candidate.id] = fileURL
-                self.isPreviewLoading = false
-                self.startPreviewPlayback(url: fileURL, candidateID: candidate.id)
-            } catch {
-                guard !Task.isCancelled, self.previewCandidateID == candidate.id else {
-                    return
-                }
-                self.isPreviewLoading = false
-                self.isPreviewPlaying = false
-                self.previewCandidateID = nil
-                self.previewError = error.localizedDescription
-                self.appendLog(level: "ERROR", category: "PREVIEW", message: "Ошибка превью: \(error.localizedDescription)")
-            }
-        }
+        previewCandidateID = candidate.id
+        isPreviewLoading = true
+        startPreviewPlayback(url: streamURL, candidateID: candidate.id)
     }
 
     func stopPreview() {
-        previewTask?.cancel()
-        previewTask = nil
+        previewStatusObservation?.invalidate()
+        previewStatusObservation = nil
         if let observer = previewEndObserver {
             NotificationCenter.default.removeObserver(observer)
             previewEndObserver = nil
+        }
+        if let observer = previewFailObserver {
+            NotificationCenter.default.removeObserver(observer)
+            previewFailObserver = nil
         }
         previewPlayer?.pause()
         previewPlayer = nil
@@ -174,21 +131,34 @@ final class ExtensionRuntime: ObservableObject {
 
     func clearPreviewCache() {
         stopPreview()
-        previewCachedURLs.removeAll()
         previewError = nil
-        try? fm.removeItem(at: previewCacheDirectory)
     }
 
     private func startPreviewPlayback(url: URL, candidateID: String) {
-        if let observer = previewEndObserver {
-            NotificationCenter.default.removeObserver(observer)
-            previewEndObserver = nil
-        }
         let item = AVPlayerItem(url: url)
         let player = AVPlayer(playerItem: item)
         previewPlayer = player
         previewCandidateID = candidateID
-        isPreviewPlaying = true
+
+        previewStatusObservation = item.observe(\.status, options: [.new]) { [weak self] playerItem, _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.previewCandidateID == candidateID else { return }
+                switch playerItem.status {
+                case .readyToPlay:
+                    self.isPreviewLoading = false
+                    self.isPreviewPlaying = true
+                case .failed:
+                    let msg = playerItem.error?.localizedDescription ?? "Не удалось воспроизвести превью."
+                    self.stopPreview()
+                    self.previewError = msg
+                    self.appendLog(level: "ERROR", category: "PREVIEW", message: "Ошибка превью: \(msg)")
+                case .unknown:
+                    break
+                @unknown default:
+                    break
+                }
+            }
+        }
 
         previewEndObserver = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemDidPlayToEndTime,
@@ -197,121 +167,26 @@ final class ExtensionRuntime: ObservableObject {
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self, self.previewCandidateID == candidateID else { return }
-                self.isPreviewPlaying = false
-                self.previewCandidateID = nil
+                self.stopPreview()
+            }
+        }
+
+        previewFailObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemFailedToPlayToEndTime,
+            object: item,
+            queue: .main
+        ) { [weak self] notification in
+            let err = notification.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
+            Task { @MainActor [weak self] in
+                guard let self, self.previewCandidateID == candidateID else { return }
+                let msg = err?.localizedDescription ?? "Прервано воспроизведение превью."
+                self.stopPreview()
+                self.previewError = msg
+                self.appendLog(level: "ERROR", category: "PREVIEW", message: "Ошибка превью: \(msg)")
             }
         }
 
         player.play()
-    }
-
-    private func fetchPreviewFile(
-        for candidate: RemoteTrackCandidate,
-        ext: InstalledExtension?,
-        script: String?,
-        cacheDirectory: URL
-    ) async throws -> URL {
-        if !fm.fileExists(atPath: cacheDirectory.path) {
-            try fm.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
-        }
-
-        let safeBase = sanitizedFileName("preview_\(candidate.id)")
-
-        if let directURL = URL(string: candidate.downloadURL),
-           directURL.scheme == "https" || directURL.scheme == "http" {
-            var request = URLRequest(url: directURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 90)
-            request.setValue("LosslessPlayer/1.0", forHTTPHeaderField: "User-Agent")
-            candidate.headers?.forEach { request.setValue($0.value, forHTTPHeaderField: $0.key) }
-
-            let (tempURL, response) = try await URLSession.shared.download(for: request)
-            defer { try? fm.removeItem(at: tempURL) }
-            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-                throw ExtensionError.badHTTPStatus(http.statusCode)
-            }
-            let fileExt = resolvedFileExtension(for: candidate, response: response, sourceURL: directURL)
-            let dest = cacheDirectory.appendingPathComponent("\(safeBase).\(fileExt)")
-            if fm.fileExists(atPath: dest.path) {
-                try? fm.removeItem(at: dest)
-            }
-            try fm.moveItem(at: tempURL, to: dest)
-            return dest
-        }
-
-        guard let ext, let script, !script.isEmpty else {
-            throw ExtensionError.archiveInvalid("Скрипт плагина «\(candidate.extensionID)» недоступен.")
-        }
-
-        let targetURL = cacheDirectory.appendingPathComponent("\(safeBase).m4a")
-        let rawTrackID = candidate.downloadURL.isEmpty ? candidate.id : candidate.downloadURL
-
-        let savedPath = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<String, Error>) in
-            previewWorkerQueue.async { [weak self] in
-                guard let self else {
-                    continuation.resume(throwing: ExtensionError.archiveInvalid("Runtime released."))
-                    return
-                }
-                guard let context = JSContext() else {
-                    continuation.resume(throwing: ExtensionError.archiveInvalid("Не удалось создать JSContext."))
-                    return
-                }
-
-                var jsErrorMessage: String?
-                context.exceptionHandler = { _, exception in
-                    let msg = exception?.toString() ?? "Unknown JS exception"
-                    jsErrorMessage = msg
-                    self.appendLog(level: "ERROR", category: "PREVIEW:\(ext.id)", message: "EXCEPTION: \(msg)")
-                }
-
-                self.installHostBridge(
-                    into: context,
-                    extensionID: ext.id,
-                    displayName: ext.displayName,
-                    reportDownloadProgress: false
-                )
-                context.evaluateScript(script)
-
-                if let jsErrorMessage {
-                    continuation.resume(throwing: ExtensionError.archiveInvalid(jsErrorMessage))
-                    return
-                }
-
-                let escapedID = Self.jsonLiteral(rawTrackID)
-                let escapedQuality = Self.jsonLiteral("LOSSLESS")
-                let escapedPath = Self.jsonLiteral(targetURL.path)
-                let settings = Self.buildSettingsJSON(for: ext.id)
-
-                let invocation = """
-                (function() {
-                    var ext = globalThis.__registeredExtension;
-                    if (ext && typeof ext.initialize === 'function') {
-                        try { ext.initialize(\(settings.json)); } catch (e) { log.error("initialize failed: " + e); }
-                    }
-                    if (!ext || typeof ext.download !== 'function') {
-                        return JSON.stringify({ success: false, error_message: "Плагин не реализует метод download()." });
-                    }
-                    var res = ext.download(\(escapedID), \(escapedQuality), \(escapedPath), function() {}, { allowFallback: true });
-                    return JSON.stringify(res || { success: false, error_message: "Пустой ответ от download()." });
-                })();
-                """
-
-                let raw = context.evaluateScript(invocation)?.toString() ?? ""
-                guard let data = raw.data(using: .utf8),
-                      let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                    continuation.resume(throwing: ExtensionError.archiveInvalid(jsErrorMessage ?? "Не удалось разобрать ответ плагина."))
-                    return
-                }
-
-                let success = (dict["success"] as? Bool) ?? false
-                if success, let filePath = dict["file_path"] as? String, !filePath.isEmpty {
-                    continuation.resume(returning: filePath)
-                } else {
-                    let message = (dict["error_message"] as? String) ?? "Не удалось загрузить превью."
-                    continuation.resume(throwing: ExtensionError.fileWriteFailed(message))
-                }
-            }
-        }
-
-        return URL(fileURLWithPath: savedPath)
     }
 
     // MARK: - Status & Signed Session
@@ -819,23 +694,6 @@ final class ExtensionRuntime: ObservableObject {
         }
 
         let baseName = sanitizedFileName("\(candidate.artist) - \(candidate.title)")
-
-        if let cachedURL = cachedPreviewURL(for: candidate.id) {
-            activeDownloadProgress = 0.50
-            activeOperationStatus = "Копирование из кэша «\(candidate.title)»..."
-            let tempCopy = tracksDirectory.appendingPathComponent(".copy_\(UUID().uuidString).\(cachedURL.pathExtension.isEmpty ? "m4a" : cachedURL.pathExtension)")
-            try fm.copyItem(at: cachedURL, to: tempCopy)
-            let saved = try await finalizeToALACIfNeeded(
-                savedURL: tempCopy,
-                baseName: baseName,
-                tracksDirectory: tracksDirectory,
-                replaceExistingURL: replaceExistingURL
-            )
-            activeDownloadProgress = 1.0
-            lastStatus = "Сохранено: \(saved.lastPathComponent)"
-            appendLog(level: "INFO", category: "DOWNLOAD", message: "Сохранено из кэша превью: \(saved.path)")
-            return saved
-        }
 
         if let directURL = URL(string: candidate.downloadURL),
            directURL.scheme == "https" || directURL.scheme == "http" {
@@ -2085,6 +1943,12 @@ final class ExtensionRuntime: ObservableObject {
                 return nil
             }()
 
+            let previewURL: String? = {
+                if let s = item["preview_url"] as? String, !s.isEmpty { return s }
+                if let s = item["preview"] as? String, !s.isEmpty { return s }
+                return nil
+            }()
+
             return RemoteTrackCandidate(
                 id: id,
                 extensionID: extensionID,
@@ -2097,7 +1961,8 @@ final class ExtensionRuntime: ObservableObject {
                 downloadURL: downloadTarget,
                 headers: headers,
                 artworkURL: artworkURL,
-                releaseDate: releaseDate
+                releaseDate: releaseDate,
+                previewURL: previewURL
             )
         }
     }
