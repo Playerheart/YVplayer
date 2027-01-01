@@ -2,6 +2,7 @@ import Foundation
 import AVFoundation
 import JavaScriptCore
 import CryptoKit
+import CommonCrypto
 import Combine
 import AuthenticationServices
 import UIKit
@@ -1050,11 +1051,11 @@ final class ExtensionRuntime: ObservableObject {
                     var ext = globalThis.__registeredExtension;
                     var result = null;
                     if (ext && typeof ext.searchTracks === 'function') {
-                        result = ext.searchTracks(\(escapedQuery));
+                        result = ext.searchTracks(\(escapedQuery), 50);
                     } else if (ext && typeof ext.customSearch === 'function') {
-                        result = ext.customSearch(\(escapedQuery), { filter: "track" });
+                        result = ext.customSearch(\(escapedQuery), { filter: "track", limit: 50 });
                     } else if (typeof searchTracks === 'function') {
-                        result = searchTracks(\(escapedQuery));
+                        result = searchTracks(\(escapedQuery), 50);
                     } else if (typeof search === 'function') {
                         result = search(\(escapedQuery));
                     }
@@ -1724,10 +1725,26 @@ final class ExtensionRuntime: ObservableObject {
             }
             return result
         }
+        let fileTransformPatternedBlocks: @convention(block) (String, String, String?, JSValue?) -> String = { [weak self] inputPath, outputPath, optionsJSON, onProgress in
+            self?.appendLog(level: "INFO", category: "FILE:\(extensionID)", message: "TRANSFORM START \(inputPath) -> \(outputPath)")
+            let result = Self.syncTransformPatternedBlocks(
+                inputPath: inputPath,
+                outputPath: outputPath,
+                optionsJSON: optionsJSON,
+                onProgress: { processed, total in
+                    if let onProgress, !onProgress.isNull, !onProgress.isUndefined {
+                        onProgress.call(withArguments: [processed, total])
+                    }
+                }
+            )
+            self?.appendLog(level: "INFO", category: "FILE:\(extensionID)", message: "TRANSFORM END -> \(result)")
+            return result
+        }
         context.setObject(fileExists, forKeyedSubscript: "__fileExists" as NSString)
         context.setObject(fileDelete, forKeyedSubscript: "__fileDelete" as NSString)
         context.setObject(fileDownload, forKeyedSubscript: "__fileDownload" as NSString)
         context.setObject(fileDownloadSegments, forKeyedSubscript: "__fileDownloadSegments" as NSString)
+        context.setObject(fileTransformPatternedBlocks, forKeyedSubscript: "__fileTransformPatternedBlocks" as NSString)
         context.evaluateScript("""
         var file = {
             exists: function(path) { return __fileExists(String(path || "")); },
@@ -1739,6 +1756,11 @@ final class ExtensionRuntime: ObservableObject {
             downloadSegments: function(urls, outputPath, opts) {
                 var headers = opts && opts.headers ? JSON.stringify(opts.headers) : null;
                 return JSON.parse(__fileDownloadSegments(JSON.stringify(urls || []), String(outputPath), headers));
+            },
+            transformPatternedBlocks: function(inputPath, outputPath, opts, onProgress) {
+                var optsJSON = opts ? JSON.stringify(opts) : "{}";
+                var cb = (typeof onProgress === 'function') ? onProgress : null;
+                return JSON.parse(__fileTransformPatternedBlocks(String(inputPath || ""), String(outputPath || ""), optsJSON, cb));
             }
         };
         """)
@@ -1868,6 +1890,133 @@ final class ExtensionRuntime: ObservableObject {
             onSegmentProgress?(index + 1, total)
         }
         return encodeJSON(["success": true, "segments": urlStrings.count, "bytes": totalBytes])
+    }
+
+    nonisolated private static func syncTransformPatternedBlocks(
+        inputPath: String,
+        outputPath: String,
+        optionsJSON: String?,
+        onProgress: ((Int64, Int64) -> Void)? = nil
+    ) -> String {
+        guard let optionsData = optionsJSON?.data(using: .utf8),
+              let opts = try? JSONSerialization.jsonObject(with: optionsData) as? [String: Any] else {
+            return encodeJSON(["success": false, "error": "Invalid transform options"])
+        }
+
+        let algorithm = (opts["algorithm"] as? String)?.lowercased() ?? "blowfish"
+        let mode = (opts["mode"] as? String)?.lowercased() ?? "cbc"
+        let operationStr = (opts["operation"] as? String)?.lowercased() ?? "decrypt"
+        let padding = (opts["padding"] as? String)?.lowercased() ?? "none"
+        let keyEncoding = (opts["keyEncoding"] as? String)?.lowercased() ?? "hex"
+        let ivEncoding = (opts["ivEncoding"] as? String)?.lowercased() ?? "hex"
+        let keyStr = (opts["key"] as? String) ?? ""
+        let ivStr = (opts["iv"] as? String) ?? ""
+        let segmentSize = max(1, (opts["segmentSize"] as? Int) ?? 2048)
+        let transformEvery = max(1, (opts["transformEvery"] as? Int) ?? 3)
+        let transformOffset = (opts["transformOffset"] as? Int) ?? 0
+        let transformPartial = (opts["transformPartial"] as? Bool) ?? false
+
+        guard algorithm == "blowfish", mode == "cbc", padding == "none" else {
+            return encodeJSON(["success": false, "error": "Unsupported cipher config: \(algorithm)/\(mode)/\(padding)"])
+        }
+
+        func decodeBytes(_ value: String, encoding: String) -> [UInt8]? {
+            if encoding == "hex" {
+                let chars = Array(value.trimmingCharacters(in: .whitespacesAndNewlines))
+                guard chars.count % 2 == 0 else { return nil }
+                var out: [UInt8] = []
+                out.reserveCapacity(chars.count / 2)
+                for i in stride(from: 0, to: chars.count, by: 2) {
+                    guard let byte = UInt8(String(chars[i...i + 1]), radix: 16) else { return nil }
+                    out.append(byte)
+                }
+                return out
+            } else if encoding == "base64" {
+                guard let data = Data(base64Encoded: value) else { return nil }
+                return Array(data)
+            }
+            return Array(value.utf8)
+        }
+
+        guard let keyBytes = decodeBytes(keyStr, encoding: keyEncoding), !keyBytes.isEmpty,
+              let ivBytes = decodeBytes(ivStr, encoding: ivEncoding), ivBytes.count == kCCBlockSizeBlowfish else {
+            return encodeJSON(["success": false, "error": "Invalid key or IV"])
+        }
+
+        let ccOperation: CCOperation = (operationStr == "encrypt") ? CCOperation(kCCEncrypt) : CCOperation(kCCDecrypt)
+        let fm = FileManager.default
+        let outputURL = URL(fileURLWithPath: outputPath)
+        let outputDir = outputURL.deletingLastPathComponent()
+        try? fm.createDirectory(at: outputDir, withIntermediateDirectories: true)
+        try? fm.removeItem(at: outputURL)
+        guard fm.createFile(atPath: outputPath, contents: nil),
+              let inputHandle = FileHandle(forReadingAtPath: inputPath),
+              let outputHandle = FileHandle(forWritingAtPath: outputPath) else {
+            return encodeJSON(["success": false, "error": "Failed to open input or output file"])
+        }
+        defer {
+            try? inputHandle.close()
+            try? outputHandle.close()
+        }
+
+        let totalSize = (try? fm.attributesOfItem(atPath: inputPath)[.size] as? Int64) ?? 0
+        let reportStep: Int64 = 1_048_576
+        var nextReport = reportStep
+        var processed: Int64 = 0
+        var segmentIndex = 0
+        var outBuffer = [UInt8](repeating: 0, count: segmentSize)
+
+        do {
+            while true {
+                guard let chunk = try inputHandle.read(upToCount: segmentSize), !chunk.isEmpty else {
+                    break
+                }
+
+                let isFullSegment = chunk.count == segmentSize
+                let matchesPattern = ((segmentIndex - transformOffset) % transformEvery) == 0
+                let shouldTransform = matchesPattern && (isFullSegment || transformPartial) && (chunk.count % kCCBlockSizeBlowfish == 0)
+
+                if shouldTransform {
+                    var numBytesMoved = 0
+                    let status = chunk.withUnsafeBytes { inRaw -> CCCryptorStatus in
+                        guard let inPtr = inRaw.baseAddress else { return CCCryptorStatus(kCCParamError) }
+                        return CCCrypt(
+                            ccOperation,
+                            CCAlgorithm(kCCAlgorithmBlowfish),
+                            CCOptions(0),
+                            keyBytes,
+                            keyBytes.count,
+                            ivBytes,
+                            inPtr,
+                            chunk.count,
+                            &outBuffer,
+                            outBuffer.count,
+                            &numBytesMoved
+                        )
+                    }
+                    guard status == kCCSuccess else {
+                        try? fm.removeItem(at: outputURL)
+                        return encodeJSON(["success": false, "error": "Blowfish CCCrypt failed with status \(status)"])
+                    }
+                    try outputHandle.write(contentsOf: Data(bytes: outBuffer, count: numBytesMoved))
+                } else {
+                    try outputHandle.write(contentsOf: chunk)
+                }
+
+                processed += Int64(chunk.count)
+                segmentIndex += 1
+                if processed >= nextReport {
+                    onProgress?(processed, totalSize)
+                    nextReport = processed + reportStep
+                }
+            }
+        } catch {
+            try? fm.removeItem(at: outputURL)
+            return encodeJSON(["success": false, "error": error.localizedDescription])
+        }
+
+        onProgress?(processed, totalSize)
+        return encodeJSON(["success": true, "path": outputPath, "bytes": processed])
     }
 
     nonisolated private static func parseCandidates(from data: Data, extensionID: String) -> [RemoteTrackCandidate] {
