@@ -1,4 +1,5 @@
 import Foundation
+import AVFoundation
 import JavaScriptCore
 import CryptoKit
 import Combine
@@ -585,7 +586,12 @@ final class ExtensionRuntime: ObservableObject {
                 to: tracksDirectory,
                 replaceExistingURL: replaceExistingURL
             )
-            saved = try finalizeToFLACIfNeeded(savedURL: saved, baseName: baseName, tracksDirectory: tracksDirectory, replaceExistingURL: replaceExistingURL)
+            saved = try await finalizeToALACIfNeeded(
+                savedURL: saved,
+                baseName: baseName,
+                tracksDirectory: tracksDirectory,
+                replaceExistingURL: replaceExistingURL
+            )
             activeDownloadProgress = 1.0
             lastStatus = "Сохранено: \(saved.lastPathComponent)"
             appendLog(level: "INFO", category: "DOWNLOAD", message: "Прямое сохранение завершено: \(saved.path)")
@@ -605,9 +611,9 @@ final class ExtensionRuntime: ObservableObject {
 
         let targetURL: URL
         if let replaceExistingURL {
-            targetURL = replaceExistingURL.deletingPathExtension().appendingPathExtension("flac")
+            targetURL = replaceExistingURL.deletingPathExtension().appendingPathExtension("m4a")
         } else {
-            targetURL = uniqueDestinationURL(in: tracksDirectory, baseName: baseName, fileExtension: "flac")
+            targetURL = uniqueDestinationURL(in: tracksDirectory, baseName: baseName, fileExtension: "m4a")
         }
 
         let rawTrackID = candidate.downloadURL.isEmpty ? candidate.id : candidate.downloadURL
@@ -622,7 +628,7 @@ final class ExtensionRuntime: ObservableObject {
         )
 
         var savedURL = URL(fileURLWithPath: savedPath)
-        savedURL = try finalizeToFLACIfNeeded(
+        savedURL = try await finalizeToALACIfNeeded(
             savedURL: savedURL,
             baseName: baseName,
             tracksDirectory: tracksDirectory,
@@ -635,26 +641,27 @@ final class ExtensionRuntime: ObservableObject {
         return savedURL
     }
 
-    private func finalizeToFLACIfNeeded(
+    private func finalizeToALACIfNeeded(
         savedURL: URL,
         baseName: String,
         tracksDirectory: URL,
         replaceExistingURL: URL?
-    ) throws -> URL {
+    ) async throws -> URL {
         guard fm.fileExists(atPath: savedURL.path) else {
             throw ExtensionError.fileWriteFailed("Итоговый файл не найден после загрузки.")
         }
 
         let destinationURL: URL
         if let replaceExistingURL {
-            destinationURL = replaceExistingURL.deletingPathExtension().appendingPathExtension("flac")
+            destinationURL = replaceExistingURL.deletingPathExtension().appendingPathExtension("m4a")
         } else {
-            destinationURL = uniqueDestinationURL(in: tracksDirectory, baseName: baseName, fileExtension: "flac")
+            destinationURL = uniqueDestinationURL(in: tracksDirectory, baseName: baseName, fileExtension: "m4a")
         }
 
-        setDownloadProgress(0.88, status: "Конвертация в FLAC...")
+        setDownloadProgress(0.88, status: "Конвертация в ALAC...")
 
-        if savedURL.pathExtension.lowercased() == "flac" {
+        let isAlreadyALAC = await ALACConverterBridge.isALACFile(url: savedURL)
+        if isAlreadyALAC {
             if savedURL.standardizedFileURL != destinationURL.standardizedFileURL {
                 if let replaceExistingURL, fm.fileExists(atPath: replaceExistingURL.path) {
                     try? fm.removeItem(at: replaceExistingURL)
@@ -664,19 +671,30 @@ final class ExtensionRuntime: ObservableObject {
                 }
                 try fm.moveItem(at: savedURL, to: destinationURL)
             }
-            setDownloadProgress(0.98, status: "Финализация FLAC...")
+            setDownloadProgress(0.98, status: "Финализация ALAC...")
             return destinationURL
         }
 
-        let converted = try FLACConverterBridge.convertToFLAC(sourceURL: savedURL, destinationURL: destinationURL)
-        try? fm.removeItem(at: savedURL)
+        let tempOutputURL = tracksDirectory.appendingPathComponent(".alac_\(UUID().uuidString).m4a")
+        defer { try? fm.removeItem(at: tempOutputURL) }
+
+        try await ALACConverterBridge.convertToALAC(sourceURL: savedURL, destinationURL: tempOutputURL)
+
+        if savedURL.standardizedFileURL != destinationURL.standardizedFileURL {
+            try? fm.removeItem(at: savedURL)
+        }
         if let replaceExistingURL,
-           replaceExistingURL.standardizedFileURL != converted.standardizedFileURL,
+           replaceExistingURL.standardizedFileURL != destinationURL.standardizedFileURL,
            fm.fileExists(atPath: replaceExistingURL.path) {
             try? fm.removeItem(at: replaceExistingURL)
         }
-        setDownloadProgress(0.98, status: "Финализация FLAC...")
-        return converted
+        if fm.fileExists(atPath: destinationURL.path) {
+            try fm.removeItem(at: destinationURL)
+        }
+        try fm.moveItem(at: tempOutputURL, to: destinationURL)
+
+        setDownloadProgress(0.98, status: "Финализация ALAC...")
+        return destinationURL
     }
 
     private func downloadDirectHTTP(
@@ -1642,7 +1660,7 @@ final class ExtensionRuntime: ObservableObject {
                 album: album,
                 duration: duration,
                 qualityBadge: cleanQuality,
-                fileExtension: "flac",
+                fileExtension: "m4a",
                 downloadURL: downloadTarget,
                 headers: headers,
                 artworkURL: artworkURL
@@ -1665,7 +1683,7 @@ final class ExtensionRuntime: ObservableObject {
             if mime.contains("mp4") || mime.contains("m4a") || mime.contains("aac") { return "m4a" }
             if mime.contains("mpeg") || mime.contains("mp3") { return "mp3" }
         }
-        return candidate.fileExtension.isEmpty ? "flac" : candidate.fileExtension
+        return candidate.fileExtension.isEmpty ? "m4a" : candidate.fileExtension
     }
 
     private func sanitizedFileName(_ raw: String) -> String {
@@ -1711,21 +1729,124 @@ final class ExtensionRuntime: ObservableObject {
     }
 }
 
-private enum FLACConverterBridge {
-    static func convertToFLAC(sourceURL: URL, destinationURL: URL) throws -> URL {
+private enum ALACConverterBridge {
+    static func isALACFile(url: URL) async -> Bool {
+        guard url.pathExtension.lowercased() == "m4a" else { return false }
+        let asset = AVURLAsset(url: url)
+        guard let audioTracks = try? await asset.loadTracks(withMediaType: .audio),
+              let track = audioTracks.first,
+              let formatDescriptions = try? await track.load(.formatDescriptions),
+              let rawDesc = formatDescriptions.first else {
+            return false
+        }
+        let subType = CMFormatDescriptionGetMediaSubType(rawDesc)
+        return subType == kAudioFormatAppleLossless
+    }
+
+    static func convertToALAC(sourceURL: URL, destinationURL: URL) async throws {
         let fm = FileManager.default
         if fm.fileExists(atPath: destinationURL.path) {
             try fm.removeItem(at: destinationURL)
         }
 
-        let inputData = try Data(contentsOf: sourceURL, options: .mappedIfSafe)
-        if inputData.starts(with: Data("fLaC".utf8)) {
-            try fm.copyItem(at: sourceURL, to: destinationURL)
-            return destinationURL
+        let asset = AVURLAsset(url: sourceURL)
+        let audioTracks = try await asset.loadTracks(withMediaType: .audio)
+        guard let audioTrack = audioTracks.first else {
+            throw ExtensionError.fileWriteFailed("В файле отсутствует аудиодорожка для конвертации в ALAC.")
         }
 
-        throw ExtensionError.fileWriteFailed(
-            "Контейнер \(sourceURL.pathExtension.uppercased()) не удалось перекодировать в FLAC: в сборке отсутствует нативный FLAC-энкодер (libFLAC/FFmpeg)."
-        )
+        let formatDescriptions = try await audioTrack.load(.formatDescriptions)
+        var sampleRate: Double = 44_100
+        var channels: Int = 2
+        var bitDepth: Int = 16
+
+        if let rawDesc = formatDescriptions.first,
+           let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(rawDesc)?.pointee {
+            if asbd.mSampleRate > 0 { sampleRate = asbd.mSampleRate }
+            if asbd.mChannelsPerFrame > 0 { channels = Int(asbd.mChannelsPerFrame) }
+            if asbd.mBitsPerChannel >= 24 {
+                bitDepth = 24
+            } else if asbd.mBitsPerChannel == 16 {
+                bitDepth = 16
+            } else if asbd.mBitsPerChannel == 32 {
+                bitDepth = 24
+            }
+        }
+
+        let reader = try AVAssetReader(asset: asset)
+        let readerOutputSettings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVLinearPCMBitDepthKey: bitDepth,
+            AVLinearPCMIsBigEndianKey: false,
+            AVLinearPCMIsFloatKey: false,
+            AVLinearPCMIsNonInterleaved: false
+        ]
+        let readerOutput = AVAssetReaderTrackOutput(track: audioTrack, outputSettings: readerOutputSettings)
+        readerOutput.alwaysCopiesSampleData = false
+        guard reader.canAdd(readerOutput) else {
+            throw ExtensionError.fileWriteFailed("Не удалось настроить чтение аудиодорожки для ALAC.")
+        }
+        reader.add(readerOutput)
+
+        let writer = try AVAssetWriter(outputURL: destinationURL, fileType: .m4a)
+        let writerInputSettings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatAppleLossless,
+            AVEncoderBitDepthHintKey: bitDepth,
+            AVSampleRateKey: sampleRate,
+            AVNumberOfChannelsKey: channels
+        ]
+        let writerInput = AVAssetWriterInput(mediaType: .audio, outputSettings: writerInputSettings)
+        writerInput.expectsMediaDataInRealTime = false
+        guard writer.canAdd(writerInput) else {
+            throw ExtensionError.fileWriteFailed("Не удалось настроить запись ALAC (.m4a).")
+        }
+        writer.add(writerInput)
+
+        guard reader.startReading() else {
+            throw reader.error ?? ExtensionError.fileWriteFailed("Не удалось запустить чтение исходного файла.")
+        }
+        guard writer.startWriting() else {
+            throw writer.error ?? ExtensionError.fileWriteFailed("Не удалось запустить запись ALAC.")
+        }
+        writer.startSession(atSourceTime: .zero)
+
+        let queue = DispatchQueue(label: "losslessplayer.alac.transcode", qos: .userInitiated)
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            var finished = false
+            writerInput.requestMediaDataWhenReady(on: queue) {
+                while writerInput.isReadyForMoreMediaData {
+                    if let sampleBuffer = readerOutput.copyNextSampleBuffer() {
+                        if !writerInput.append(sampleBuffer) {
+                            reader.cancelReading()
+                            writer.cancelWriting()
+                            if !finished {
+                                finished = true
+                                let err = writer.error ?? ExtensionError.fileWriteFailed("Ошибка записи ALAC-сэмпла.")
+                                continuation.resume(throwing: err)
+                            }
+                            return
+                        }
+                    } else {
+                        writerInput.markAsFinished()
+                        let readerStatus = reader.status
+                        let readerError = reader.error
+                        writer.finishWriting {
+                            if finished { return }
+                            finished = true
+                            if readerStatus == .failed {
+                                try? FileManager.default.removeItem(at: destinationURL)
+                                continuation.resume(throwing: readerError ?? ExtensionError.fileWriteFailed("Ошибка чтения исходного аудио."))
+                            } else if writer.status == .completed {
+                                continuation.resume(returning: ())
+                            } else {
+                                try? FileManager.default.removeItem(at: destinationURL)
+                                continuation.resume(throwing: writer.error ?? ExtensionError.fileWriteFailed("Не удалось завершить запись ALAC."))
+                            }
+                        }
+                        return
+                    }
+                }
+            }
+        }
     }
 }
