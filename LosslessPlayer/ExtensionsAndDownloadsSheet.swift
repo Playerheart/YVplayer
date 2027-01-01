@@ -3,6 +3,18 @@ import UIKit
 import UniformTypeIdentifiers
 import Combine
 
+@MainActor
+private final class DownloadsSheetState: ObservableObject {
+    static let shared = DownloadsSheetState()
+
+    @Published var selectedTab: ExtensionsAndDownloadsSheet.SheetTab = .search
+    @Published var selectedSort: ExtensionsAndDownloadsSheet.SearchSortMode = .songs
+    @Published var searchQuery = ""
+    @Published var searchResults: [RemoteTrackCandidate] = []
+
+    private init() {}
+}
+
 struct ExtensionsAndDownloadsSheet: View {
     @ObservedObject var store: ExtensionStore
     @ObservedObject var runtime: ExtensionRuntime
@@ -11,11 +23,8 @@ struct ExtensionsAndDownloadsSheet: View {
     let onTrackDownloaded: (URL) async -> Void
 
     @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var uiState = DownloadsSheetState.shared
 
-    @State private var selectedTab: SheetTab = .search
-    @State private var selectedSort: SearchSortMode = .songs
-    @State private var searchQuery = ""
-    @State private var searchResults: [RemoteTrackCandidate] = []
     @State private var showFileImporter = false
     @State private var showRegistrySettings = false
     @State private var localAlertMessage: String?
@@ -29,7 +38,7 @@ struct ExtensionsAndDownloadsSheet: View {
     @State private var duplicateCountdown = 10
     @State private var duplicateTimerTask: Task<Void, Never>?
 
-    private enum SheetTab: String, CaseIterable, Identifiable {
+    fileprivate enum SheetTab: String, CaseIterable, Identifiable {
         case search = "Поиск"
         case installed = "Установленные"
         case registry = "Реестр"
@@ -37,7 +46,7 @@ struct ExtensionsAndDownloadsSheet: View {
         var id: String { rawValue }
     }
 
-    private enum SearchSortMode: String, CaseIterable, Identifiable {
+    fileprivate enum SearchSortMode: String, CaseIterable, Identifiable {
         case songs = "Песни"
         case albums = "Альбомы"
         case year = "По году"
@@ -76,11 +85,11 @@ struct ExtensionsAndDownloadsSheet: View {
     }
 
     private var sortedSongs: [RemoteTrackCandidate] {
-        switch selectedSort {
+        switch uiState.selectedSort {
         case .songs:
-            return searchResults
+            return uiState.searchResults
         case .albums:
-            return searchResults.sorted {
+            return uiState.searchResults.sorted {
                 let cmp = $0.album.localizedCaseInsensitiveCompare($1.album)
                 if cmp == .orderedSame {
                     return $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending
@@ -88,7 +97,7 @@ struct ExtensionsAndDownloadsSheet: View {
                 return cmp == .orderedAscending
             }
         case .year:
-            return searchResults.sorted {
+            return uiState.searchResults.sorted {
                 let y0 = releaseYear(for: $0) ?? 0
                 let y1 = releaseYear(for: $1) ?? 0
                 if y0 != y1 {
@@ -101,7 +110,7 @@ struct ExtensionsAndDownloadsSheet: View {
 
     private var albumGroups: [AlbumGroup] {
         var buckets: [String: [RemoteTrackCandidate]] = [:]
-        for item in searchResults {
+        for item in uiState.searchResults {
             let albumName = item.album.trimmingCharacters(in: .whitespacesAndNewlines)
             let key = albumName.isEmpty ? "Без альбома" : albumName
             buckets[key, default: []].append(item)
@@ -120,7 +129,7 @@ struct ExtensionsAndDownloadsSheet: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                Picker("Раздел", selection: $selectedTab) {
+                Picker("Раздел", selection: $uiState.selectedTab) {
                     ForEach(SheetTab.allCases) { tab in
                         Text(tab.rawValue).tag(tab)
                     }
@@ -167,7 +176,7 @@ struct ExtensionsAndDownloadsSheet: View {
 
                 Divider()
 
-                switch selectedTab {
+                switch uiState.selectedTab {
                 case .search:
                     searchSection
                 case .installed:
@@ -371,7 +380,7 @@ struct ExtensionsAndDownloadsSheet: View {
     }
 
     private var activeStatusBanner: String? {
-        if selectedTab == .search {
+        if uiState.selectedTab == .search {
             return runtime.lastStatus ?? store.statusMessage
         }
         return store.statusMessage ?? runtime.lastStatus
@@ -383,17 +392,17 @@ struct ExtensionsAndDownloadsSheet: View {
                 ForEach(SearchSortMode.allCases) { mode in
                     Button {
                         withAnimation(.easeInOut(duration: 0.2)) {
-                            selectedSort = mode
+                            uiState.selectedSort = mode
                         }
                     } label: {
                         Text(mode.rawValue)
-                            .font(.caption.weight(selectedSort == mode ? .semibold : .regular))
-                            .foregroundStyle(selectedSort == mode ? Color.black : Color.primary)
+                            .font(.caption.weight(uiState.selectedSort == mode ? .semibold : .regular))
+                            .foregroundStyle(uiState.selectedSort == mode ? Color.black : Color.primary)
                             .padding(.horizontal, 12)
                             .padding(.vertical, 6)
                             .background(
                                 Capsule()
-                                    .fill(selectedSort == mode ? Color.white : Color.secondary.opacity(0.18))
+                                    .fill(uiState.selectedSort == mode ? Color.white : Color.secondary.opacity(0.18))
                             )
                     }
                     .buttonStyle(.plain)
@@ -407,7 +416,7 @@ struct ExtensionsAndDownloadsSheet: View {
     private var searchSection: some View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
-                TextField("Исполнитель или название трека", text: $searchQuery)
+                TextField("Исполнитель или название трека", text: $uiState.searchQuery)
                     .textFieldStyle(.roundedBorder)
                     .submitLabel(.search)
                     .onSubmit {
@@ -426,12 +435,12 @@ struct ExtensionsAndDownloadsSheet: View {
                     }
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(runtime.isSearching || searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.enabledDownloadExtensions.isEmpty)
+                .disabled(runtime.isSearching || uiState.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.enabledDownloadExtensions.isEmpty)
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
 
-            if !searchResults.isEmpty {
+            if !uiState.searchResults.isEmpty {
                 sortBar
             }
 
@@ -441,13 +450,13 @@ struct ExtensionsAndDownloadsSheet: View {
                     systemImage: "puzzlepiece.extension",
                     description: Text("Установите и включите плагин загрузки во вкладке «Реестр» или импортируйте локальный файл .sflx.")
                 )
-            } else if searchResults.isEmpty && !runtime.isSearching {
+            } else if uiState.searchResults.isEmpty && !runtime.isSearching {
                 ContentUnavailableView(
                     "Поиск треков",
                     systemImage: "arrow.down.circle",
                     description: Text("Активно плагинов загрузки: \(store.enabledDownloadExtensions.count).")
                 )
-            } else if selectedSort == .albums {
+            } else if uiState.selectedSort == .albums {
                 List {
                     ForEach(albumGroups) { group in
                         Section {
@@ -959,11 +968,11 @@ struct ExtensionsAndDownloadsSheet: View {
     }
 
     private func runSearch() {
-        let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let query = uiState.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return }
 
         Task {
-            searchResults = await runtime.search(
+            uiState.searchResults = await runtime.search(
                 query: query,
                 using: store.enabledDownloadExtensions,
                 store: store
