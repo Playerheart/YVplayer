@@ -88,6 +88,35 @@ struct RemoteTrackCandidate: Identifiable, Codable, Equatable, Hashable {
     let downloadURL: String
     let headers: [String: String]?
     let artworkURL: String?
+    let releaseDate: String?
+
+    init(
+        id: String,
+        extensionID: String,
+        title: String,
+        artist: String,
+        album: String,
+        duration: TimeInterval,
+        qualityBadge: String,
+        fileExtension: String,
+        downloadURL: String,
+        headers: [String: String]?,
+        artworkURL: String?,
+        releaseDate: String? = nil
+    ) {
+        self.id = id
+        self.extensionID = extensionID
+        self.title = title
+        self.artist = artist
+        self.album = album
+        self.duration = duration
+        self.qualityBadge = qualityBadge
+        self.fileExtension = fileExtension
+        self.downloadURL = downloadURL
+        self.headers = headers
+        self.artworkURL = artworkURL
+        self.releaseDate = releaseDate
+    }
 }
 
 enum ExtensionError: LocalizedError {
