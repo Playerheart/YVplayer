@@ -1144,6 +1144,21 @@ final class ExtensionRuntime: ObservableObject {
                 return signedSession.fetch("POST", path, body, headers);
             }
         };
+        var session = {
+            configure: function(cfg) { return signedSession.configure(cfg); },
+            isAvailable: function() { return signedSession.isAvailable(); },
+            status: function() { return signedSession.status(); },
+            preflight: function() { return signedSession.preflight(); },
+            clear: function() { return signedSession.clear(); },
+            signedFetch: function(method, path, body, headers) {
+                return signedSession.fetch(method, path, body, headers);
+            },
+            completeGrant: function(grant) {
+                var res = signedSession.completeGrant(grant || "");
+                res.success = Boolean(res && (res.ok || res.success));
+                return res;
+            }
+        };
         """)
 
         let fileExists: @convention(block) (String) -> Bool = { path in
