@@ -18,6 +18,7 @@ private final class WebAuthContextProvider: NSObject, ASWebAuthenticationPresent
 final class ExtensionRuntime: ObservableObject {
     @Published private(set) var isSearching = false
     @Published private(set) var downloadingCandidateIDs: Set<String> = []
+    @Published private(set) var activeOperationStatus: String?
     @Published var lastStatus: String?
     @Published private(set) var debugLogEntries: [String] = []
     @Published private(set) var lastSavedLogURL: URL?
@@ -56,6 +57,12 @@ final class ExtensionRuntime: ObservableObject {
         f.dateFormat = "yyyy-MM-dd_HH-mm-ss"
         return f
     }()
+
+    nonisolated private func setOperationStatus(_ text: String?) {
+        Task { @MainActor [weak self] in
+            self?.activeOperationStatus = text
+        }
+    }
 
     // MARK: - Signed Session Configuration & Persistence
 
@@ -115,6 +122,9 @@ final class ExtensionRuntime: ObservableObject {
         guard let client = getOrCreateSignedSessionClient(for: extensionID) else {
             throw SignedSessionError.invalidConfig("Signed session is not configured for \(extensionID)")
         }
+
+        activeOperationStatus = "Подготовка проверки (\(extensionID))..."
+        defer { activeOperationStatus = nil }
 
         let challenge: (authURL: String, callbackURL: String, state: String)
         if let saved = cachedPendingAuth(for: extensionID) {
@@ -187,6 +197,7 @@ final class ExtensionRuntime: ObservableObject {
             throw SignedSessionError.invalidRoute("Missing grant in callback URL")
         }
 
+        activeOperationStatus = "Обмен токена сессии..."
         try await completeVerification(grant: grant, for: extensionID)
     }
 
@@ -405,12 +416,19 @@ final class ExtensionRuntime: ObservableObject {
 
         isSearching = true
         lastStatus = nil
+        activeOperationStatus = "Поиск треков..."
+        defer {
+            isSearching = false
+            activeOperationStatus = nil
+        }
+
         appendLog(level: "INFO", category: "SEARCH", message: "Старт поиска query=\"\(trimmed)\", плагинов: \(extensions.map(\.id).joined(separator: ", "))")
 
         var allResults: [RemoteTrackCandidate] = []
         var failedCount = 0
 
         for ext in extensions {
+            activeOperationStatus = "Поиск в \(ext.displayName)..."
             guard let script = store.readEntryScript(for: ext), !script.isEmpty else {
                 failedCount += 1
                 appendLog(level: "ERROR", category: ext.id, message: "Не удалось прочитать JS-скрипт плагина.")
@@ -430,7 +448,6 @@ final class ExtensionRuntime: ObservableObject {
             }
         }
 
-        isSearching = false
         if allResults.isEmpty && failedCount > 0 && lastStatus == nil {
             lastStatus = "Плагины не вернули результатов (ошибок: \(failedCount))."
         } else if !allResults.isEmpty {
@@ -446,7 +463,13 @@ final class ExtensionRuntime: ObservableObject {
         store: ExtensionStore? = nil
     ) async throws -> URL {
         downloadingCandidateIDs.insert(candidate.id)
-        defer { downloadingCandidateIDs.remove(candidate.id) }
+        activeOperationStatus = "Подготовка загрузки «\(candidate.title)»..."
+        defer {
+            downloadingCandidateIDs.remove(candidate.id)
+            if downloadingCandidateIDs.isEmpty {
+                activeOperationStatus = nil
+            }
+        }
 
         appendLog(
             level: "INFO",
@@ -460,6 +483,7 @@ final class ExtensionRuntime: ObservableObject {
 
         if let directURL = URL(string: candidate.downloadURL),
            directURL.scheme == "https" || directURL.scheme == "http" {
+            activeOperationStatus = "Скачивание «\(candidate.title)»..."
             let saved = try await downloadDirectHTTP(
                 url: directURL,
                 candidate: candidate,
@@ -488,6 +512,7 @@ final class ExtensionRuntime: ObservableObject {
         )
 
         let rawTrackID = candidate.downloadURL.isEmpty ? candidate.id : candidate.downloadURL
+        activeOperationStatus = "Получение метаданных и ссылки (\(ext.displayName))..."
         let savedPath = try await executePluginDownload(
             trackID: rawTrackID,
             quality: "LOSSLESS",
@@ -661,6 +686,12 @@ final class ExtensionRuntime: ObservableObject {
                     return
                 }
 
+                let progressBlock: @convention(block) (Double) -> Void = { [weak self] percent in
+                    let p = Int(percent.rounded())
+                    self?.setOperationStatus("Загрузка (\(ext.displayName)): \(p)%")
+                }
+                context.setObject(progressBlock, forKeyedSubscript: "__reportProgress" as NSString)
+
                 let escapedID = Self.jsonLiteral(trackID)
                 let escapedQuality = Self.jsonLiteral(quality)
                 let escapedPath = Self.jsonLiteral(outputPath)
@@ -683,6 +714,7 @@ final class ExtensionRuntime: ObservableObject {
                     }
                     var res = ext.download(\(escapedID), \(escapedQuality), \(escapedPath), function(p) {
                         log.debug("download progress: " + p + "%");
+                        __reportProgress(Number(p || 0));
                     }, { allowFallback: true });
                     return JSON.stringify(res || { success: false, error_message: "Пустой ответ от download()." });
                 })();
@@ -807,6 +839,10 @@ final class ExtensionRuntime: ObservableObject {
             let digest = SHA256.hash(data: Data(input.utf8))
             return digest.map { String(format: "%02x", $0) }.joined()
         }
+        let md5Block: @convention(block) (String) -> String = { input in
+            let digest = Insecure.MD5.hash(data: Data(input.utf8))
+            return digest.map { String(format: "%02x", $0) }.joined()
+        }
         let randomHexBlock: @convention(block) (Int) -> String = { count in
             let byteCount = max(1, min(count, 64))
             var bytes = [UInt8](repeating: 0, count: byteCount)
@@ -818,6 +854,7 @@ final class ExtensionRuntime: ObservableObject {
             return true
         }
         context.setObject(sha256Block, forKeyedSubscript: "__sha256" as NSString)
+        context.setObject(md5Block, forKeyedSubscript: "__md5" as NSString)
         context.setObject(randomHexBlock, forKeyedSubscript: "__randomHex" as NSString)
         context.setObject(sleepBlock, forKeyedSubscript: "__sleep" as NSString)
         context.evaluateScript("""
@@ -826,6 +863,7 @@ final class ExtensionRuntime: ObservableObject {
             randomUserAgent: function() { return "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"; },
             appVersion: function() { return "1.0.0"; },
             sha256: function(s) { return __sha256(String(s || "")); },
+            md5: function(s) { return __md5(String(s || "")); },
             randomHex: function(n) { return __randomHex(Number(n || 16)); },
             base64Encode: function(s) { return btoa(String(s || "")); },
             base64Decode: function(s) { return atob(String(s || "")); },
@@ -1080,6 +1118,7 @@ final class ExtensionRuntime: ObservableObject {
                 }
             }
 
+            self.setOperationStatus("Запрос к серверу (\(path))...")
             self.appendLog(level: "INFO", category: "SESSION:\(extensionID)", message: "SIGNED \(method.uppercased()) \(path)")
             let start = Date()
             let sem = DispatchSemaphore(value: 0)
@@ -1203,15 +1242,19 @@ final class ExtensionRuntime: ObservableObject {
             return ok
         }
         let fileDownload: @convention(block) (String, String, String?) -> String = { [weak self] urlString, outputPath, headersJSON in
+            self?.setOperationStatus("Скачивание аудиофайла...")
             self?.appendLog(level: "INFO", category: "FILE:\(extensionID)", message: "DOWNLOAD START \(urlString) -> \(outputPath)\nHeaders: \(headersJSON ?? "{}")")
             let result = Self.syncDownloadFile(urlString: urlString, outputPath: outputPath, headersJSON: headersJSON)
             self?.appendLog(level: "INFO", category: "FILE:\(extensionID)", message: "DOWNLOAD END -> \(result)")
+            self?.setOperationStatus("Обработка и расшифровка...")
             return result
         }
         let fileDownloadSegments: @convention(block) (String, String, String?) -> String = { [weak self] urlsJSON, outputPath, headersJSON in
+            self?.setOperationStatus("Скачивание сегментов аудио...")
             self?.appendLog(level: "INFO", category: "FILE:\(extensionID)", message: "DOWNLOAD SEGMENTS START -> \(outputPath)\nHeaders: \(headersJSON ?? "{}")")
             let result = Self.syncDownloadSegments(urlsJSON: urlsJSON, outputPath: outputPath, headersJSON: headersJSON)
             self?.appendLog(level: "INFO", category: "FILE:\(extensionID)", message: "DOWNLOAD SEGMENTS END -> \(result)")
+            self?.setOperationStatus("Сборка файла...")
             return result
         }
         context.setObject(fileExists, forKeyedSubscript: "__fileExists" as NSString)
