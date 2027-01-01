@@ -89,6 +89,7 @@ struct RemoteTrackCandidate: Identifiable, Codable, Equatable, Hashable {
     let headers: [String: String]?
     let artworkURL: String?
     let releaseDate: String?
+    let previewURL: String?
 
     init(
         id: String,
@@ -102,7 +103,8 @@ struct RemoteTrackCandidate: Identifiable, Codable, Equatable, Hashable {
         downloadURL: String,
         headers: [String: String]?,
         artworkURL: String?,
-        releaseDate: String? = nil
+        releaseDate: String? = nil,
+        previewURL: String? = nil
     ) {
         self.id = id
         self.extensionID = extensionID
@@ -116,6 +118,7 @@ struct RemoteTrackCandidate: Identifiable, Codable, Equatable, Hashable {
         self.headers = headers
         self.artworkURL = artworkURL
         self.releaseDate = releaseDate
+        self.previewURL = previewURL
     }
 }
 
