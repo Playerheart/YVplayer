@@ -220,7 +220,10 @@ final class ExtensionRuntime: ObservableObject {
     nonisolated private func setDownloadProgress(_ progress: Double?, status: String? = nil) {
         let clamped = progress.map { max(0.0, min(1.0, $0)) }
         Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self,
+                  self.activeDownloadCandidateID != nil || !self.downloadingCandidateIDs.isEmpty else {
+                return
+            }
             self.activeDownloadProgress = clamped
             if let status {
                 self.activeOperationStatus = status
@@ -813,7 +816,8 @@ final class ExtensionRuntime: ObservableObject {
             destinationURL = uniqueDestinationURL(in: tracksDirectory, baseName: baseName, fileExtension: "m4a")
         }
 
-        setDownloadProgress(0.88, status: "Конвертация в ALAC...")
+        activeDownloadProgress = 0.88
+        activeOperationStatus = "Конвертация в ALAC..."
 
         let isAlreadyALAC = await ALACConverterBridge.isALACFile(url: savedURL)
         appendLog(level: "INFO", category: "ALAC", message: "Проверка кодека источника: isAlreadyALAC=\(isAlreadyALAC)")
@@ -831,7 +835,8 @@ final class ExtensionRuntime: ObservableObject {
                 }
                 try fm.moveItem(at: savedURL, to: destinationURL)
             }
-            setDownloadProgress(0.98, status: "Финализация ALAC...")
+            activeDownloadProgress = 0.98
+            activeOperationStatus = "Финализация ALAC..."
             appendLog(level: "INFO", category: "ALAC", message: "Файл уже ALAC без доп. тегов, перемещён в \(destinationURL.path)")
             return destinationURL
         }
@@ -872,7 +877,8 @@ final class ExtensionRuntime: ObservableObject {
         }
         try fm.moveItem(at: tempOutputURL, to: destinationURL)
 
-        setDownloadProgress(0.98, status: "Финализация ALAC...")
+        activeDownloadProgress = 0.98
+        activeOperationStatus = "Финализация ALAC..."
         appendLog(level: "INFO", category: "ALAC", message: "Финализация завершена: destination=\"\(destinationURL.path)\"")
         return destinationURL
     }
