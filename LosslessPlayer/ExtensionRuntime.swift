@@ -16,8 +16,19 @@ private final class WebAuthContextProvider: NSObject, ASWebAuthenticationPresent
 
 @MainActor
 final class ExtensionRuntime: ObservableObject {
+    struct QueuedDownloadItem: Identifiable {
+        let id: UUID
+        let candidate: RemoteTrackCandidate
+        let tracksDirectory: URL
+        let replaceExistingURL: URL?
+        let completion: (Result<URL, Error>) -> Void
+    }
+
     @Published private(set) var isSearching = false
     @Published private(set) var downloadingCandidateIDs: Set<String> = []
+    @Published private(set) var activeDownloadCandidateID: String?
+    @Published private(set) var activeDownloadProgress: Double?
+    @Published private(set) var queuedDownloadCount: Int = 0
     @Published private(set) var activeOperationStatus: String?
     @Published var lastStatus: String?
     @Published private(set) var debugLogEntries: [String] = []
@@ -28,6 +39,10 @@ final class ExtensionRuntime: ObservableObject {
     private let fm = FileManager.default
     private let workerQueue = DispatchQueue(label: "losslessplayer.extension.runtime", qos: .userInitiated)
     private var lastSearchExtensions: [String: InstalledExtension] = [:]
+
+    private var downloadQueue: [QueuedDownloadItem] = []
+    private var queueProcessorTask: Task<Void, Never>?
+    private weak var activeStore: ExtensionStore?
 
     nonisolated private let logLock = NSLock()
     nonisolated(unsafe) private var rawLogEntries: [String] = []
@@ -64,7 +79,16 @@ final class ExtensionRuntime: ObservableObject {
         }
     }
 
-    // MARK: - Signed Session Configuration & Persistence
+    nonisolated private func setDownloadProgress(_ progress: Double?, status: String? = nil) {
+        let clamped = progress.map { max(0.0, min(1.0, $0)) }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.activeDownloadProgress = clamped
+            if let status {
+                self.activeOperationStatus = status
+            }
+        }
+    }
 
     nonisolated private static func sessionConfigKey(for extensionID: String) -> String {
         "\(sessionConfigPrefix)\(extensionID)"
@@ -275,7 +299,7 @@ final class ExtensionRuntime: ObservableObject {
 
     nonisolated private static func saveSignedSessionRecord(_ record: SignedSessionRecord, for extensionID: String) {
         if let data = try? JSONEncoder().encode(record) {
-            UserDefaults.standard.set(data, forKey: sessionRecordKey(for: extensionID))
+            UserDefaults.standard.set(data, forKey: Self.sessionRecordKey(for: extensionID))
         }
     }
 
@@ -286,8 +310,6 @@ final class ExtensionRuntime: ObservableObject {
         }
         return record
     }
-
-    // MARK: - Per-extension settings (customEndpoint / API Key)
 
     nonisolated private static func settingsKey(extensionID: String, field: String) -> String {
         "\(settingsPrefix)\(extensionID).\(field)"
@@ -347,8 +369,6 @@ final class ExtensionRuntime: ObservableObject {
         return (encodeJSON(payload), encodeJSON(redacted))
     }
 
-    // MARK: - Logging
-
     func clearDebugLog() {
         logLock.withLock {
             rawLogEntries.removeAll()
@@ -402,13 +422,12 @@ final class ExtensionRuntime: ObservableObject {
         return "\(prefix)\n... [truncated, total \(text.count) chars]"
     }
 
-    // MARK: - Search & Download
-
     func search(
         query: String,
         using extensions: [InstalledExtension],
         store: ExtensionStore
     ) async -> [RemoteTrackCandidate] {
+        activeStore = store
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !extensions.isEmpty else {
             return []
@@ -457,16 +476,89 @@ final class ExtensionRuntime: ObservableObject {
         return allResults
     }
 
+    func enqueueDownloads(
+        _ candidates: [RemoteTrackCandidate],
+        to tracksDirectory: URL,
+        store: ExtensionStore,
+        replaceExistingURL: URL? = nil,
+        onTrackFinished: (@MainActor (Result<URL, Error>) -> Void)? = nil
+    ) {
+        guard !candidates.isEmpty else { return }
+        activeStore = store
+
+        for (index, candidate) in candidates.enumerated() {
+            let replaceURL = (index == 0) ? replaceExistingURL : nil
+            let item = QueuedDownloadItem(
+                id: UUID(),
+                candidate: candidate,
+                tracksDirectory: tracksDirectory,
+                replaceExistingURL: replaceURL,
+                completion: { result in
+                    Task { @MainActor in
+                        onTrackFinished?(result)
+                    }
+                }
+            )
+            downloadQueue.append(item)
+            downloadingCandidateIDs.insert(candidate.id)
+        }
+        queuedDownloadCount = downloadQueue.count
+        startQueueProcessorIfNeeded()
+    }
+
+    private func startQueueProcessorIfNeeded() {
+        guard queueProcessorTask == nil else { return }
+        queueProcessorTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                self.queueProcessorTask = nil
+                self.activeDownloadCandidateID = nil
+                self.activeDownloadProgress = nil
+                self.queuedDownloadCount = 0
+                self.activeOperationStatus = nil
+            }
+
+            while !self.downloadQueue.isEmpty {
+                let next = self.downloadQueue.removeFirst()
+                self.queuedDownloadCount = self.downloadQueue.count
+                self.activeDownloadCandidateID = next.candidate.id
+                self.activeDownloadProgress = 0.01
+
+                do {
+                    let savedURL = try await self.downloadTrack(
+                        next.candidate,
+                        to: next.tracksDirectory,
+                        store: self.activeStore,
+                        replaceExistingURL: next.replaceExistingURL
+                    )
+                    next.completion(.success(savedURL))
+                } catch {
+                    next.completion(.failure(error))
+                }
+            }
+        }
+    }
+
     func downloadTrack(
         _ candidate: RemoteTrackCandidate,
         to tracksDirectory: URL,
-        store: ExtensionStore? = nil
+        store: ExtensionStore? = nil,
+        replaceExistingURL: URL? = nil
     ) async throws -> URL {
+        if let store {
+            activeStore = store
+        }
         downloadingCandidateIDs.insert(candidate.id)
+        activeDownloadCandidateID = candidate.id
+        activeDownloadProgress = 0.02
         activeOperationStatus = "Подготовка загрузки «\(candidate.title)»..."
         defer {
             downloadingCandidateIDs.remove(candidate.id)
-            if downloadingCandidateIDs.isEmpty {
+            if activeDownloadCandidateID == candidate.id {
+                activeDownloadCandidateID = nil
+            }
+            if downloadingCandidateIDs.isEmpty && downloadQueue.isEmpty {
+                activeDownloadProgress = nil
                 activeOperationStatus = nil
             }
         }
@@ -481,56 +573,117 @@ final class ExtensionRuntime: ObservableObject {
             try fm.createDirectory(at: tracksDirectory, withIntermediateDirectories: true)
         }
 
+        let baseName = sanitizedFileName("\(candidate.artist) - \(candidate.title)")
+
         if let directURL = URL(string: candidate.downloadURL),
            directURL.scheme == "https" || directURL.scheme == "http" {
             activeOperationStatus = "Скачивание «\(candidate.title)»..."
-            let saved = try await downloadDirectHTTP(
+            activeDownloadProgress = 0.15
+            var saved = try await downloadDirectHTTP(
                 url: directURL,
                 candidate: candidate,
-                to: tracksDirectory
+                to: tracksDirectory,
+                replaceExistingURL: replaceExistingURL
             )
+            saved = try finalizeToFLACIfNeeded(savedURL: saved, baseName: baseName, tracksDirectory: tracksDirectory, replaceExistingURL: replaceExistingURL)
+            activeDownloadProgress = 1.0
             lastStatus = "Сохранено: \(saved.lastPathComponent)"
             appendLog(level: "INFO", category: "DOWNLOAD", message: "Прямое сохранение завершено: \(saved.path)")
             return saved
         }
 
-        let ext = store?.installedExtension(id: candidate.extensionID)
+        let resolvedStore = store ?? activeStore
+        let ext = resolvedStore?.installedExtension(id: candidate.extensionID)
             ?? lastSearchExtensions[candidate.extensionID]
-        guard let ext, let script = store?.readEntryScript(for: ext), !script.isEmpty else {
+        guard let ext, let script = resolvedStore?.readEntryScript(for: ext), !script.isEmpty else {
             let message = "Скрипт плагина «\(candidate.extensionID)» недоступен."
             appendLog(level: "ERROR", category: "DOWNLOAD", message: message)
             throw ExtensionError.archiveInvalid(message)
         }
 
-        ensureSignedSessionConfigured(for: ext, store: store)
+        ensureSignedSessionConfigured(for: ext, store: resolvedStore)
 
-        let baseName = sanitizedFileName("\(candidate.artist) - \(candidate.title)")
-        let outputURL = uniqueDestinationURL(
-            in: tracksDirectory,
-            baseName: baseName,
-            fileExtension: candidate.fileExtension.isEmpty ? "flac" : candidate.fileExtension
-        )
+        let targetURL: URL
+        if let replaceExistingURL {
+            targetURL = replaceExistingURL.deletingPathExtension().appendingPathExtension("flac")
+        } else {
+            targetURL = uniqueDestinationURL(in: tracksDirectory, baseName: baseName, fileExtension: "flac")
+        }
 
         let rawTrackID = candidate.downloadURL.isEmpty ? candidate.id : candidate.downloadURL
+        activeDownloadProgress = 0.08
         activeOperationStatus = "Получение метаданных и ссылки (\(ext.displayName))..."
         let savedPath = try await executePluginDownload(
             trackID: rawTrackID,
             quality: "LOSSLESS",
-            outputPath: outputURL.path,
+            outputPath: targetURL.path,
             script: script,
             ext: ext
         )
 
-        let savedURL = URL(fileURLWithPath: savedPath)
+        var savedURL = URL(fileURLWithPath: savedPath)
+        savedURL = try finalizeToFLACIfNeeded(
+            savedURL: savedURL,
+            baseName: baseName,
+            tracksDirectory: tracksDirectory,
+            replaceExistingURL: replaceExistingURL
+        )
+
+        activeDownloadProgress = 1.0
         lastStatus = "Сохранено: \(savedURL.lastPathComponent)"
         appendLog(level: "INFO", category: "DOWNLOAD", message: "Сохранено плагином: \(savedURL.path)")
         return savedURL
     }
 
+    private func finalizeToFLACIfNeeded(
+        savedURL: URL,
+        baseName: String,
+        tracksDirectory: URL,
+        replaceExistingURL: URL?
+    ) throws -> URL {
+        guard fm.fileExists(atPath: savedURL.path) else {
+            throw ExtensionError.fileWriteFailed("Итоговый файл не найден после загрузки.")
+        }
+
+        let destinationURL: URL
+        if let replaceExistingURL {
+            destinationURL = replaceExistingURL.deletingPathExtension().appendingPathExtension("flac")
+        } else {
+            destinationURL = uniqueDestinationURL(in: tracksDirectory, baseName: baseName, fileExtension: "flac")
+        }
+
+        setDownloadProgress(0.88, status: "Конвертация в FLAC...")
+
+        if savedURL.pathExtension.lowercased() == "flac" {
+            if savedURL.standardizedFileURL != destinationURL.standardizedFileURL {
+                if let replaceExistingURL, fm.fileExists(atPath: replaceExistingURL.path) {
+                    try? fm.removeItem(at: replaceExistingURL)
+                }
+                if fm.fileExists(atPath: destinationURL.path) {
+                    try fm.removeItem(at: destinationURL)
+                }
+                try fm.moveItem(at: savedURL, to: destinationURL)
+            }
+            setDownloadProgress(0.98, status: "Финализация FLAC...")
+            return destinationURL
+        }
+
+        let converted = try FLACConverterBridge.convertToFLAC(sourceURL: savedURL, destinationURL: destinationURL)
+        try? fm.removeItem(at: savedURL)
+        if let replaceExistingURL,
+           replaceExistingURL.standardizedFileURL != converted.standardizedFileURL,
+           fm.fileExists(atPath: replaceExistingURL.path) {
+            try? fm.removeItem(at: replaceExistingURL)
+        }
+        setDownloadProgress(0.98, status: "Финализация FLAC...")
+        return converted
+    }
+
     private func downloadDirectHTTP(
         url: URL,
         candidate: RemoteTrackCandidate,
-        to tracksDirectory: URL
+        to tracksDirectory: URL,
+        replaceExistingURL: URL?
     ) async throws -> URL {
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 90)
         request.setValue("LosslessPlayer/1.0", forHTTPHeaderField: "User-Agent")
@@ -558,7 +711,15 @@ final class ExtensionRuntime: ObservableObject {
 
         let fileExt = resolvedFileExtension(for: candidate, response: response, sourceURL: url)
         let baseName = sanitizedFileName("\(candidate.artist) - \(candidate.title)")
-        let destinationURL = uniqueDestinationURL(in: tracksDirectory, baseName: baseName, fileExtension: fileExt)
+        let destinationURL: URL
+        if let replaceExistingURL {
+            destinationURL = replaceExistingURL.deletingPathExtension().appendingPathExtension(fileExt)
+            if fm.fileExists(atPath: destinationURL.path) {
+                try fm.removeItem(at: destinationURL)
+            }
+        } else {
+            destinationURL = uniqueDestinationURL(in: tracksDirectory, baseName: baseName, fileExtension: fileExt)
+        }
         try fm.moveItem(at: tempURL, to: destinationURL)
         return destinationURL
     }
@@ -678,7 +839,7 @@ final class ExtensionRuntime: ObservableObject {
                     self.appendLog(level: "ERROR", category: "JS:\(ext.id)", message: "EXCEPTION: \(msg)")
                 }
 
-                self.installHostBridge(into: context, extensionID: ext.id)
+                self.installHostBridge(into: context, extensionID: ext.id, displayName: ext.displayName)
                 context.evaluateScript(script)
 
                 if let jsErrorMessage {
@@ -687,8 +848,10 @@ final class ExtensionRuntime: ObservableObject {
                 }
 
                 let progressBlock: @convention(block) (Double) -> Void = { [weak self] percent in
-                    let p = Int(percent.rounded())
-                    self?.setOperationStatus("Загрузка (\(ext.displayName)): \(p)%")
+                    let clampedPercent = max(0.0, min(100.0, percent))
+                    let p = Int(clampedPercent.rounded())
+                    let unified = 0.12 + (clampedPercent / 100.0) * 0.74
+                    self?.setDownloadProgress(unified, status: "Загрузка (\(ext.displayName)): \(p)%")
                 }
                 context.setObject(progressBlock, forKeyedSubscript: "__reportProgress" as NSString)
 
@@ -750,9 +913,10 @@ final class ExtensionRuntime: ObservableObject {
         }
     }
 
-    nonisolated private func installHostBridge(into context: JSContext, extensionID: String) {
+    nonisolated private func installHostBridge(into context: JSContext, extensionID: String, displayName: String? = nil) {
         let storagePrefix = "losslessplayer.ext.storage.\(extensionID)."
         let bodyLimit = maxBodyLogLength
+        let extLabel = displayName ?? extensionID
 
         context.evaluateScript("""
         globalThis.__registeredExtension = null;
@@ -1118,7 +1282,7 @@ final class ExtensionRuntime: ObservableObject {
                 }
             }
 
-            self.setOperationStatus("Запрос к серверу (\(path))...")
+            self.setDownloadProgress(0.10, status: "Запрос к серверу (\(path))...")
             self.appendLog(level: "INFO", category: "SESSION:\(extensionID)", message: "SIGNED \(method.uppercased()) \(path)")
             let start = Date()
             let sem = DispatchSemaphore(value: 0)
@@ -1242,19 +1406,29 @@ final class ExtensionRuntime: ObservableObject {
             return ok
         }
         let fileDownload: @convention(block) (String, String, String?) -> String = { [weak self] urlString, outputPath, headersJSON in
-            self?.setOperationStatus("Скачивание аудиофайла...")
+            self?.setDownloadProgress(0.18, status: "Скачивание аудиофайла...")
             self?.appendLog(level: "INFO", category: "FILE:\(extensionID)", message: "DOWNLOAD START \(urlString) -> \(outputPath)\nHeaders: \(headersJSON ?? "{}")")
             let result = Self.syncDownloadFile(urlString: urlString, outputPath: outputPath, headersJSON: headersJSON)
             self?.appendLog(level: "INFO", category: "FILE:\(extensionID)", message: "DOWNLOAD END -> \(result)")
-            self?.setOperationStatus("Обработка и расшифровка...")
+            self?.setDownloadProgress(0.86, status: "Обработка и расшифровка...")
             return result
         }
         let fileDownloadSegments: @convention(block) (String, String, String?) -> String = { [weak self] urlsJSON, outputPath, headersJSON in
-            self?.setOperationStatus("Скачивание сегментов аудио...")
+            self?.setDownloadProgress(0.16, status: "Скачивание сегментов (\(extLabel))...")
             self?.appendLog(level: "INFO", category: "FILE:\(extensionID)", message: "DOWNLOAD SEGMENTS START -> \(outputPath)\nHeaders: \(headersJSON ?? "{}")")
-            let result = Self.syncDownloadSegments(urlsJSON: urlsJSON, outputPath: outputPath, headersJSON: headersJSON)
+            let result = Self.syncDownloadSegments(
+                urlsJSON: urlsJSON,
+                outputPath: outputPath,
+                headersJSON: headersJSON,
+                onSegmentProgress: { done, total in
+                    let frac = Double(done) / Double(max(total, 1))
+                    let unified = 0.16 + frac * 0.68
+                    let pct = Int((unified * 100).rounded())
+                    self?.setDownloadProgress(unified, status: "Загрузка (\(extLabel)): \(pct)%")
+                }
+            )
             self?.appendLog(level: "INFO", category: "FILE:\(extensionID)", message: "DOWNLOAD SEGMENTS END -> \(result)")
-            self?.setOperationStatus("Сборка файла...")
+            self?.setDownloadProgress(0.86, status: "Сборка файла...")
             return result
         }
         context.setObject(fileExists, forKeyedSubscript: "__fileExists" as NSString)
@@ -1339,7 +1513,12 @@ final class ExtensionRuntime: ObservableObject {
         }
     }
 
-    nonisolated private static func syncDownloadSegments(urlsJSON: String, outputPath: String, headersJSON: String?) -> String {
+    nonisolated private static func syncDownloadSegments(
+        urlsJSON: String,
+        outputPath: String,
+        headersJSON: String?,
+        onSegmentProgress: ((Int, Int) -> Void)? = nil
+    ) -> String {
         guard let uData = urlsJSON.data(using: .utf8),
               let urlStrings = try? JSONSerialization.jsonObject(with: uData) as? [String],
               !urlStrings.isEmpty else {
@@ -1364,7 +1543,8 @@ final class ExtensionRuntime: ObservableObject {
         defer { try? handle.close() }
 
         var totalBytes: Int64 = 0
-        for uStr in urlStrings {
+        let total = urlStrings.count
+        for (index, uStr) in urlStrings.enumerated() {
             guard let url = URL(string: uStr) else {
                 try? FileManager.default.removeItem(at: dest)
                 return encodeJSON(["success": false, "error": "Invalid segment URL", "error_type": "download_error"])
@@ -1392,6 +1572,7 @@ final class ExtensionRuntime: ObservableObject {
             }
             handle.write(chunk)
             totalBytes += Int64(chunk.count)
+            onSegmentProgress?(index + 1, total)
         }
         return encodeJSON(["success": true, "segments": urlStrings.count, "bytes": totalBytes])
     }
@@ -1447,12 +1628,6 @@ final class ExtensionRuntime: ObservableObject {
                 ?? "LOSSLESS"
             let cleanQuality = quality.isEmpty ? "LOSSLESS" : quality
 
-            let ext = ((item["ext"] as? String)
-                ?? (item["file_extension"] as? String)
-                ?? (item["format"] as? String)
-                ?? "flac")
-                .trimmingCharacters(in: CharacterSet(charactersIn: "."))
-                .lowercased()
             let headers = item["headers"] as? [String: String]
             let artworkURL = (item["artwork_url"] as? String)
                 ?? (item["cover_url"] as? String)
@@ -1467,7 +1642,7 @@ final class ExtensionRuntime: ObservableObject {
                 album: album,
                 duration: duration,
                 qualityBadge: cleanQuality,
-                fileExtension: ext.isEmpty ? "flac" : ext,
+                fileExtension: "flac",
                 downloadURL: downloadTarget,
                 headers: headers,
                 artworkURL: artworkURL
@@ -1533,5 +1708,24 @@ final class ExtensionRuntime: ObservableObject {
             return "{}"
         }
         return str
+    }
+}
+
+private enum FLACConverterBridge {
+    static func convertToFLAC(sourceURL: URL, destinationURL: URL) throws -> URL {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: destinationURL.path) {
+            try fm.removeItem(at: destinationURL)
+        }
+
+        let inputData = try Data(contentsOf: sourceURL, options: .mappedIfSafe)
+        if inputData.starts(with: Data("fLaC".utf8)) {
+            try fm.copyItem(at: sourceURL, to: destinationURL)
+            return destinationURL
+        }
+
+        throw ExtensionError.fileWriteFailed(
+            "Контейнер \(sourceURL.pathExtension.uppercased()) не удалось перекодировать в FLAC: в сборке отсутствует нативный FLAC-энкодер (libFLAC/FFmpeg)."
+        )
     }
 }
