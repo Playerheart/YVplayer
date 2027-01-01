@@ -2,6 +2,17 @@ import Foundation
 import JavaScriptCore
 import CryptoKit
 import Combine
+import AuthenticationServices
+import UIKit
+
+private final class WebAuthContextProvider: NSObject, ASWebAuthenticationPresentationContextProviding {
+    func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
+        UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap(\.windows)
+            .first(where: \.isKeyWindow) ?? ASPresentationAnchor()
+    }
+}
 
 @MainActor
 final class ExtensionRuntime: ObservableObject {
@@ -10,6 +21,8 @@ final class ExtensionRuntime: ObservableObject {
     @Published var lastStatus: String?
     @Published private(set) var debugLogEntries: [String] = []
     @Published private(set) var lastSavedLogURL: URL?
+    @Published private(set) var pendingVerificationURL: URL?
+    @Published private(set) var pendingVerificationExtensionID: String?
 
     private let fm = FileManager.default
     private let workerQueue = DispatchQueue(label: "losslessplayer.extension.runtime", qos: .userInitiated)
@@ -20,7 +33,15 @@ final class ExtensionRuntime: ObservableObject {
     private let maxLogEntries = 2000
     nonisolated private let maxBodyLogLength = 8000
 
+    private let sessionLock = NSLock()
+    nonisolated(unsafe) private var signedSessionClients: [String: SignedSessionClient] = [:]
+    nonisolated(unsafe) private var pendingAuthState: [String: (authURL: String, callbackURL: String, state: String)] = [:]
+    private var activeWebAuthSession: ASWebAuthenticationSession?
+    private let webAuthContextProvider = WebAuthContextProvider()
+
     nonisolated private static let settingsPrefix = "losslessplayer.ext.settings."
+    nonisolated private static let sessionConfigPrefix = "losslessplayer.ext.signedSession.config."
+    nonisolated private static let sessionRecordPrefix = "losslessplayer.ext.signedSession.record."
 
     nonisolated private static let logTimestampFormatter: DateFormatter = {
         let f = DateFormatter()
@@ -35,6 +56,199 @@ final class ExtensionRuntime: ObservableObject {
         f.dateFormat = "yyyy-MM-dd_HH-mm-ss"
         return f
     }()
+
+    // MARK: - Signed Session Configuration & Persistence
+
+    nonisolated private static func sessionConfigKey(for extensionID: String) -> String {
+        "\(sessionConfigPrefix)\(extensionID)"
+    }
+
+    nonisolated private static func sessionRecordKey(for extensionID: String) -> String {
+        "\(sessionRecordPrefix)\(extensionID)"
+    }
+
+    func configureSignedSession(_ config: SignedSessionConfig, for extensionID: String) {
+        saveSignedSessionConfig(config, for: extensionID)
+        let record = loadSignedSessionRecord(for: extensionID)
+        let client = SignedSessionClient(config: config, record: record)
+        sessionLock.lock()
+        signedSessionClients[extensionID] = client
+        sessionLock.unlock()
+        appendLog(level: "INFO", category: "SESSION:\(extensionID)", message: "Configured namespace=\(config.namespace), baseUrl=\(config.baseUrl)")
+    }
+
+    func signedSessionConfig(for extensionID: String) -> SignedSessionConfig? {
+        Self.loadSignedSessionConfig(for: extensionID)
+    }
+
+    func clearSignedSession(for extensionID: String) async {
+        let client = getOrCreateSignedSessionClient(for: extensionID)
+        if let client {
+            var rec = await client.currentRecord()
+            rec.clearSession()
+            await client.updateRecord(rec)
+            Self.saveSignedSessionRecord(rec, for: extensionID)
+        } else {
+            var rec = Self.loadSignedSessionRecord(for: extensionID)
+            rec.clearSession()
+            Self.saveSignedSessionRecord(rec, for: extensionID)
+        }
+        sessionLock.lock()
+        pendingAuthState.removeValue(forKey: extensionID)
+        sessionLock.unlock()
+        if pendingVerificationExtensionID == extensionID {
+            pendingVerificationURL = nil
+            pendingVerificationExtensionID = nil
+        }
+        appendLog(level: "INFO", category: "SESSION:\(extensionID)", message: "Session cleared")
+    }
+
+    func startVerification(for extensionID: String) async throws {
+        guard let client = getOrCreateSignedSessionClient(for: extensionID) else {
+            throw SignedSessionError.invalidConfig("Signed session is not configured for \(extensionID)")
+        }
+
+        let challenge: (authURL: String, callbackURL: String, state: String)
+        if let saved = cachedPendingAuth(for: extensionID) {
+            challenge = saved
+        } else {
+            switch try await client.bootstrap() {
+            case .sessionReady:
+                let rec = await client.currentRecord()
+                Self.saveSignedSessionRecord(rec, for: extensionID)
+                pendingVerificationURL = nil
+                pendingVerificationExtensionID = nil
+                return
+            case .verificationRequired(let authURL, let callbackURL, let state):
+                challenge = (authURL, callbackURL, state)
+                storePendingAuth(challenge, for: extensionID)
+            }
+        }
+
+        guard let authURL = URL(string: challenge.authURL),
+              let callbackScheme = URL(string: challenge.callbackURL)?.scheme else {
+            throw SignedSessionError.invalidRoute("Invalid verification or callback URL")
+        }
+
+        pendingVerificationURL = authURL
+        pendingVerificationExtensionID = extensionID
+
+        let callbackURL: URL = try await withCheckedThrowingContinuation { continuation in
+            let session = ASWebAuthenticationSession(url: authURL, callbackURLScheme: callbackScheme) { [weak self] url, error in
+                Task { @MainActor in
+                    self?.activeWebAuthSession = nil
+                    if let error {
+                        continuation.resume(throwing: error)
+                    } else if let url {
+                        continuation.resume(returning: url)
+                    } else {
+                        continuation.resume(throwing: SignedSessionError.unavailableSession)
+                    }
+                }
+            }
+            session.presentationContextProvider = webAuthContextProvider
+            session.prefersEphemeralWebBrowserSession = false
+            activeWebAuthSession = session
+            if !session.start() {
+                activeWebAuthSession = nil
+                continuation.resume(throwing: SignedSessionError.unavailableSession)
+            }
+        }
+
+        guard let components = URLComponents(url: callbackURL, resolvingAgainstBaseURL: false) else {
+            throw SignedSessionError.invalidRoute("Invalid callback URL")
+        }
+        let items = components.queryItems ?? []
+        if let returnedState = items.first(where: { $0.name == "state" })?.value,
+           !challenge.state.isEmpty,
+           returnedState != challenge.state {
+            throw SignedSessionError.invalidRoute("Callback state mismatch")
+        }
+        guard let grant = items.first(where: { $0.name == "grant" })?.value, !grant.isEmpty else {
+            throw SignedSessionError.invalidRoute("Missing grant in callback URL")
+        }
+
+        try await completeVerification(grant: grant, for: extensionID)
+    }
+
+    func completeVerification(grant: String, for extensionID: String) async throws {
+        guard let client = getOrCreateSignedSessionClient(for: extensionID) else {
+            throw SignedSessionError.invalidConfig("Signed session is not configured for \(extensionID)")
+        }
+        try await client.completeGrant(grant)
+        let updated = await client.currentRecord()
+        Self.saveSignedSessionRecord(updated, for: extensionID)
+        sessionLock.lock()
+        pendingAuthState.removeValue(forKey: extensionID)
+        sessionLock.unlock()
+        if pendingVerificationExtensionID == extensionID {
+            pendingVerificationURL = nil
+            pendingVerificationExtensionID = nil
+        }
+        appendLog(level: "INFO", category: "SESSION:\(extensionID)", message: "Grant exchanged, session expires_at=\(updated.expiresAt)")
+    }
+
+    nonisolated private func getOrCreateSignedSessionClient(for extensionID: String) -> SignedSessionClient? {
+        sessionLock.lock()
+        if let existing = signedSessionClients[extensionID] {
+            sessionLock.unlock()
+            return existing
+        }
+        sessionLock.unlock()
+
+        guard let config = Self.loadSignedSessionConfig(for: extensionID) else {
+            return nil
+        }
+        let record = Self.loadSignedSessionRecord(for: extensionID)
+        let client = SignedSessionClient(config: config, record: record)
+        sessionLock.lock()
+        signedSessionClients[extensionID] = client
+        sessionLock.unlock()
+        return client
+    }
+
+    nonisolated private func storePendingAuth(_ value: (authURL: String, callbackURL: String, state: String), for extensionID: String) {
+        sessionLock.lock()
+        pendingAuthState[extensionID] = value
+        sessionLock.unlock()
+        Task { @MainActor [weak self] in
+            self?.pendingVerificationURL = URL(string: value.authURL)
+            self?.pendingVerificationExtensionID = extensionID
+        }
+    }
+
+    nonisolated private func cachedPendingAuth(for extensionID: String) -> (authURL: String, callbackURL: String, state: String)? {
+        sessionLock.lock()
+        defer { sessionLock.unlock() }
+        return pendingAuthState[extensionID]
+    }
+
+    nonisolated private func saveSignedSessionConfig(_ config: SignedSessionConfig, for extensionID: String) {
+        if let data = try? JSONEncoder().encode(config) {
+            UserDefaults.standard.set(data, forKey: Self.sessionConfigKey(for: extensionID))
+        }
+    }
+
+    nonisolated private static func loadSignedSessionConfig(for extensionID: String) -> SignedSessionConfig? {
+        guard let data = UserDefaults.standard.data(forKey: sessionConfigKey(for: extensionID)) else {
+            return nil
+        }
+        return try? JSONDecoder().decode(SignedSessionConfig.self, from: data)
+    }
+
+    nonisolated private static func saveSignedSessionRecord(_ record: SignedSessionRecord, for extensionID: String) {
+        if let data = try? JSONEncoder().encode(record) {
+            UserDefaults.standard.set(data, forKey: sessionRecordKey(for: extensionID))
+        }
+    }
+
+    nonisolated private static func loadSignedSessionRecord(for extensionID: String) -> SignedSessionRecord {
+        guard let data = UserDefaults.standard.data(forKey: sessionRecordKey(for: extensionID)),
+              let record = try? JSONDecoder().decode(SignedSessionRecord.self, from: data) else {
+            return SignedSessionRecord()
+        }
+        return record
+    }
 
     // MARK: - Per-extension settings (customEndpoint / API Key)
 
@@ -133,13 +347,15 @@ final class ExtensionRuntime: ObservableObject {
     nonisolated private func appendLog(level: String, category: String, message: String) {
         let stamp = Self.logTimestampFormatter.string(from: Date())
         let line = "[\(stamp)] [\(level)] [\(category)] \(message)"
+        logLock.lock()
+        rawLogEntries.append(line)
+        if rawLogEntries.count > maxLogEntries {
+            rawLogEntries.removeFirst(rawLogEntries.count - maxLogEntries)
+        }
+        let snapshot = rawLogEntries
+        logLock.unlock()
         Task { @MainActor [weak self] in
-            guard let self else { return }
-            self.rawLogEntries.append(line)
-            if self.rawLogEntries.count > self.maxLogEntries {
-                self.rawLogEntries.removeFirst(self.rawLogEntries.count - self.maxLogEntries)
-            }
-            self.debugLogEntries = self.rawLogEntries
+            self?.debugLogEntries = snapshot
         }
     }
 
@@ -551,11 +767,18 @@ final class ExtensionRuntime: ObservableObject {
             let digest = SHA256.hash(data: Data(input.utf8))
             return digest.map { String(format: "%02x", $0) }.joined()
         }
+        let randomHexBlock: @convention(block) (Int) -> String = { count in
+            let byteCount = max(1, min(count, 64))
+            var bytes = [UInt8](repeating: 0, count: byteCount)
+            _ = SecRandomCopyBytes(kSecRandomDefault, byteCount, &bytes)
+            return bytes.map { String(format: "%02x", $0) }.joined()
+        }
         let sleepBlock: @convention(block) (Int) -> Bool = { ms in
             Thread.sleep(forTimeInterval: Double(max(0, ms)) / 1000.0)
             return true
         }
         context.setObject(sha256Block, forKeyedSubscript: "__sha256" as NSString)
+        context.setObject(randomHexBlock, forKeyedSubscript: "__randomHex" as NSString)
         context.setObject(sleepBlock, forKeyedSubscript: "__sleep" as NSString)
         context.evaluateScript("""
         var utils = {
@@ -563,6 +786,8 @@ final class ExtensionRuntime: ObservableObject {
             randomUserAgent: function() { return "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"; },
             appVersion: function() { return "1.0.0"; },
             sha256: function(s) { return __sha256(String(s || "")); },
+            randomHex: function(n) { return __randomHex(Number(n || 16)); },
+            base64Encode: function(s) { return btoa(String(s || "")); },
             base64Decode: function(s) { return atob(String(s || "")); },
             sleep: function(ms) { return __sleep(Number(ms || 0)); },
             isDownloadCancelled: function() { return false; },
@@ -578,8 +803,9 @@ final class ExtensionRuntime: ObservableObject {
                 return Self.encodeJSON(["statusCode": 0, "body": "", "error": "Invalid URL"])
             }
 
+            let upperMethod = method.uppercased()
             var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
-            request.httpMethod = method
+            request.httpMethod = upperMethod
 
             if let headersJSON,
                let hData = headersJSON.data(using: .utf8),
@@ -588,7 +814,7 @@ final class ExtensionRuntime: ObservableObject {
                     request.setValue(String(describing: v), forHTTPHeaderField: k)
                 }
             }
-            if let body, method.uppercased() != "GET" {
+            if let body, upperMethod != "GET", upperMethod != "HEAD" {
                 request.httpBody = body.data(using: .utf8)
             }
 
@@ -597,7 +823,7 @@ final class ExtensionRuntime: ObservableObject {
             self?.appendLog(
                 level: "INFO",
                 category: "HTTP:\(extensionID)",
-                message: "REQUEST \(method) \(urlString)\nReqHeaders: \(reqHeadersStr)\(reqBodyStr.isEmpty ? "" : "\nReqBody: \(reqBodyStr)")"
+                message: "REQUEST \(upperMethod) \(urlString)\nReqHeaders: \(reqHeadersStr)\(reqBodyStr.isEmpty ? "" : "\nReqBody: \(reqBodyStr)")"
             )
 
             let start = Date()
@@ -632,7 +858,7 @@ final class ExtensionRuntime: ObservableObject {
             self?.appendLog(
                 level: (errorText != nil || statusCode >= 400) ? "ERROR" : "INFO",
                 category: "HTTP:\(extensionID)",
-                message: "RESPONSE \(statusCode) \(method) \(urlString) (\(elapsedMs) ms)\(errorText != nil ? "\nError: \(errorText!)" : "")\nResHeaders: \(Self.encodeJSON(responseHeaders))\nResBody (\(bodyString.count) chars): \(resBodyPreview)"
+                message: "RESPONSE \(statusCode) \(upperMethod) \(urlString) (\(elapsedMs) ms)\(errorText != nil ? "\nError: \(errorText!)" : "")\nResHeaders: \(Self.encodeJSON(responseHeaders))\nResBody (\(bodyString.count) chars): \(resBodyPreview)"
             )
 
             var payload: [String: Any] = [
@@ -651,6 +877,252 @@ final class ExtensionRuntime: ObservableObject {
             },
             post: function(url, body, headers) {
                 return JSON.parse(__httpRequest("POST", String(url), body !== undefined && body !== null ? String(body) : "", headers ? JSON.stringify(headers) : null));
+            },
+            put: function(url, body, headers) {
+                return JSON.parse(__httpRequest("PUT", String(url), body !== undefined && body !== null ? String(body) : "", headers ? JSON.stringify(headers) : null));
+            },
+            delete: function(url, headers) {
+                return JSON.parse(__httpRequest("DELETE", String(url), null, headers ? JSON.stringify(headers) : null));
+            },
+            request: function(method, url, body, headers) {
+                return JSON.parse(__httpRequest(String(method || "GET"), String(url), body !== undefined && body !== null ? String(body) : null, headers ? JSON.stringify(headers) : null));
+            }
+        };
+        """)
+
+        let signedSessionConfigure: @convention(block) (String) -> String = { [weak self] configJSON in
+            guard let self, let data = configJSON.data(using: .utf8) else {
+                return Self.encodeJSON(["ok": false, "error": "Invalid config JSON"])
+            }
+            do {
+                let config = try JSONDecoder().decode(SignedSessionConfig.self, from: data)
+                self.saveSignedSessionConfig(config, for: extensionID)
+                let record = Self.loadSignedSessionRecord(for: extensionID)
+                let client = SignedSessionClient(config: config, record: record)
+                self.sessionLock.lock()
+                self.signedSessionClients[extensionID] = client
+                self.sessionLock.unlock()
+                self.appendLog(level: "INFO", category: "SESSION:\(extensionID)", message: "JS configured namespace=\(config.namespace)")
+                return Self.encodeJSON(["ok": true])
+            } catch {
+                self.appendLog(level: "ERROR", category: "SESSION:\(extensionID)", message: "Config decode failed: \(error.localizedDescription)")
+                return Self.encodeJSON(["ok": false, "error": error.localizedDescription])
+            }
+        }
+
+        let signedSessionAvailable: @convention(block) () -> Bool = { [weak self] in
+            self?.getOrCreateSignedSessionClient(for: extensionID) != nil
+        }
+
+        let signedSessionStatus: @convention(block) () -> String = { [weak self] in
+            guard let self, let client = self.getOrCreateSignedSessionClient(for: extensionID) else {
+                return Self.encodeJSON(["authenticated": false, "verification_required": false, "error": "signed session runtime is not available"])
+            }
+            let sem = DispatchSemaphore(value: 0)
+            var result = "{}"
+            let hasPending = self.cachedPendingAuth(for: extensionID) != nil
+            Task.detached {
+                let rec = await client.currentRecord()
+                let config = client.config
+                result = Self.encodeJSON([
+                    "authenticated": rec.isUsable() && !hasPending,
+                    "verification_required": hasPending,
+                    "expires_at": rec.expiresAt,
+                    "install_id": rec.installId,
+                    "session_id": rec.sessionId,
+                    "app_version": config.appVersion,
+                    "platform": config.platform
+                ])
+                sem.signal()
+            }
+            _ = sem.wait(timeout: .now() + 5)
+            return result
+        }
+
+        let signedSessionPreflight: @convention(block) () -> String = { [weak self] in
+            guard let self, let client = self.getOrCreateSignedSessionClient(for: extensionID) else {
+                return Self.encodeJSON(["ok": false, "error": "signed session runtime is not available"])
+            }
+            let sem = DispatchSemaphore(value: 0)
+            var result = "{}"
+            Task.detached {
+                do {
+                    switch try await client.bootstrap() {
+                    case .sessionReady:
+                        let rec = await client.currentRecord()
+                        Self.saveSignedSessionRecord(rec, for: extensionID)
+                        result = Self.encodeJSON(["ok": true, "needsVerification": false])
+                    case .verificationRequired(let authURL, let callbackURL, let state):
+                        self.storePendingAuth((authURL, callbackURL, state), for: extensionID)
+                        result = Self.encodeJSON([
+                            "ok": false,
+                            "needsVerification": true,
+                            "error": "VERIFY_REQUIRED",
+                            "open_auth_url": authURL,
+                            "auth_url": authURL
+                        ])
+                    }
+                } catch {
+                    result = Self.encodeJSON(["ok": false, "error": error.localizedDescription])
+                }
+                sem.signal()
+            }
+            _ = sem.wait(timeout: .now() + 30)
+            return result
+        }
+
+        let signedSessionCompleteGrant: @convention(block) (String) -> String = { [weak self] grant in
+            guard let self, let client = self.getOrCreateSignedSessionClient(for: extensionID) else {
+                return Self.encodeJSON(["ok": false, "error": "signed session runtime is not available"])
+            }
+            let sem = DispatchSemaphore(value: 0)
+            var result = "{}"
+            Task.detached {
+                do {
+                    try await client.completeGrant(grant)
+                    let rec = await client.currentRecord()
+                    Self.saveSignedSessionRecord(rec, for: extensionID)
+                    self.sessionLock.lock()
+                    self.pendingAuthState.removeValue(forKey: extensionID)
+                    self.sessionLock.unlock()
+                    result = Self.encodeJSON(["ok": true, "expires_at": rec.expiresAt])
+                } catch {
+                    result = Self.encodeJSON(["ok": false, "error": error.localizedDescription])
+                }
+                sem.signal()
+            }
+            _ = sem.wait(timeout: .now() + 35)
+            return result
+        }
+
+        let signedSessionClear: @convention(block) () -> String = { [weak self] in
+            guard let self, let client = self.getOrCreateSignedSessionClient(for: extensionID) else {
+                return Self.encodeJSON(["ok": true])
+            }
+            let sem = DispatchSemaphore(value: 0)
+            Task.detached {
+                var rec = await client.currentRecord()
+                rec.clearSession()
+                await client.updateRecord(rec)
+                Self.saveSignedSessionRecord(rec, for: extensionID)
+                self.sessionLock.lock()
+                self.pendingAuthState.removeValue(forKey: extensionID)
+                self.sessionLock.unlock()
+                sem.signal()
+            }
+            _ = sem.wait(timeout: .now() + 5)
+            return Self.encodeJSON(["ok": true])
+        }
+
+        let signedSessionFetch: @convention(block) (String, String, String?, String?) -> String = { [weak self] method, path, body, headersJSON in
+            guard let self, let client = self.getOrCreateSignedSessionClient(for: extensionID) else {
+                return Self.encodeJSON(["statusCode": 0, "status": 0, "ok": false, "body": "", "error": "signed session runtime is not available"])
+            }
+
+            let bodyData = body?.data(using: .utf8) ?? Data()
+            var extraHeaders: [String: String] = [:]
+            if let headersJSON,
+               let hData = headersJSON.data(using: .utf8),
+               let dict = try? JSONSerialization.jsonObject(with: hData) as? [String: Any] {
+                for (k, v) in dict {
+                    extraHeaders[k] = String(describing: v)
+                }
+            }
+
+            self.appendLog(level: "INFO", category: "SESSION:\(extensionID)", message: "SIGNED \(method.uppercased()) \(path)")
+            let start = Date()
+            let sem = DispatchSemaphore(value: 0)
+            var output = Self.encodeJSON(["statusCode": 0, "status": 0, "ok": false, "body": "", "error": "Request timed out"])
+
+            Task.detached {
+                do {
+                    let res = try await client.signedFetch(
+                        method: method,
+                        path: path,
+                        body: bodyData,
+                        headers: extraHeaders
+                    )
+                    let rec = await client.currentRecord()
+                    Self.saveSignedSessionRecord(rec, for: extensionID)
+                    var payload: [String: Any] = [
+                        "statusCode": res.statusCode,
+                        "status": res.statusCode,
+                        "ok": res.ok,
+                        "url": res.url,
+                        "body": res.body,
+                        "headers": res.headers,
+                        "retryAfterSeconds": res.contract.retryAfterSeconds
+                    ]
+                    if !res.contract.code.isEmpty || !res.contract.origin.isEmpty || !res.contract.action.isEmpty {
+                        payload["error"] = res.contract.error
+                        payload["code"] = res.contract.code
+                        payload["origin"] = res.contract.origin
+                        payload["action"] = res.contract.action
+                        payload["retryable"] = res.contract.retryable
+                        payload["retryMode"] = res.contract.retryMode
+                    }
+                    output = Self.encodeJSON(payload)
+                    let elapsedMs = Int(Date().timeIntervalSince(start) * 1000)
+                    let preview = self.truncateForLog(res.body, limit: bodyLimit)
+                    self.appendLog(
+                        level: res.ok ? "INFO" : "ERROR",
+                        category: "SESSION:\(extensionID)",
+                        message: "SIGNED RESPONSE \(res.statusCode) \(method.uppercased()) \(path) (\(elapsedMs) ms)\nResBody (\(res.body.count) chars): \(preview)"
+                    )
+                } catch SignedSessionError.verificationRequired(let authURL) {
+                    let cb = client.config.callbackUrl
+                    self.storePendingAuth((authURL, cb, ""), for: extensionID)
+                    output = Self.encodeJSON([
+                        "statusCode": 428,
+                        "status": 428,
+                        "ok": false,
+                        "needsVerification": true,
+                        "error": "VERIFY_REQUIRED",
+                        "open_auth_url": authURL,
+                        "auth_url": authURL
+                    ])
+                    self.appendLog(level: "WARN", category: "SESSION:\(extensionID)", message: "VERIFY_REQUIRED: \(authURL)")
+                } catch {
+                    output = Self.encodeJSON([
+                        "statusCode": 0,
+                        "status": 0,
+                        "ok": false,
+                        "body": "",
+                        "error": error.localizedDescription
+                    ])
+                    self.appendLog(level: "ERROR", category: "SESSION:\(extensionID)", message: "SIGNED ERROR: \(error.localizedDescription)")
+                }
+                sem.signal()
+            }
+            _ = sem.wait(timeout: .now() + 60)
+            return output
+        }
+
+        context.setObject(signedSessionConfigure, forKeyedSubscript: "__ssConfigure" as NSString)
+        context.setObject(signedSessionAvailable, forKeyedSubscript: "__ssAvailable" as NSString)
+        context.setObject(signedSessionStatus, forKeyedSubscript: "__ssStatus" as NSString)
+        context.setObject(signedSessionPreflight, forKeyedSubscript: "__ssPreflight" as NSString)
+        context.setObject(signedSessionCompleteGrant, forKeyedSubscript: "__ssCompleteGrant" as NSString)
+        context.setObject(signedSessionClear, forKeyedSubscript: "__ssClear" as NSString)
+        context.setObject(signedSessionFetch, forKeyedSubscript: "__ssFetch" as NSString)
+        context.evaluateScript("""
+        var signedSession = {
+            configure: function(cfg) { return JSON.parse(__ssConfigure(JSON.stringify(cfg || {}))); },
+            isAvailable: function() { return Boolean(__ssAvailable()); },
+            status: function() { return JSON.parse(__ssStatus()); },
+            preflight: function() { return JSON.parse(__ssPreflight()); },
+            completeGrant: function(grant) { return JSON.parse(__ssCompleteGrant(String(grant || ""))); },
+            clear: function() { return JSON.parse(__ssClear()); },
+            fetch: function(method, path, body, headers) {
+                var bodyStr = body !== undefined && body !== null ? (typeof body === 'string' ? body : JSON.stringify(body)) : null;
+                var hdrStr = headers ? JSON.stringify(headers) : null;
+                return JSON.parse(__ssFetch(String(method || "GET"), String(path || ""), bodyStr, hdrStr));
+            },
+            get: function(path, headers) {
+                return signedSession.fetch("GET", path, null, headers);
+            },
+            post: function(path, body, headers) {
+                return signedSession.fetch("POST", path, body, headers);
             }
         };
         """)
