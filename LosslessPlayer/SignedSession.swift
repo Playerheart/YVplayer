@@ -60,6 +60,14 @@ private func parseISO8601(_ value: String) -> Date? {
     return plain.date(from: trimmed)
 }
 
+private func describeNetworkError(_ error: Error, method: String, urlString: String) -> String {
+    let ns = error as NSError
+    let failingURL = (ns.userInfo[NSURLErrorFailingURLStringErrorKey] as? String)
+        ?? (ns.userInfo[NSURLErrorFailingURLErrorKey] as? URL)?.absoluteString
+        ?? urlString
+    return "\(ns.localizedDescription) [domain=\(ns.domain), code=\(ns.code), method=\(method), url=\(failingURL)]"
+}
+
 // MARK: - Config & Record
 
 public struct SignedSessionEndpoints: Codable, Sendable {
@@ -508,6 +516,7 @@ public enum BootstrapResult: Sendable {
 public struct SignedFetchResult: Sendable {
     public let statusCode: Int
     public let ok: Bool
+    public let requestURL: String
     public let url: String
     public let body: String
     public let headers: [String: String]
@@ -522,19 +531,22 @@ public actor SignedSessionClient {
     private let session: URLSession
     private let onBootstrap: (@Sendable () async throws -> String)?
     private let onRefresh: (@Sendable () async throws -> Void)?
+    private let onLog: (@Sendable (String, String) -> Void)?
 
     public init(
         config: SignedSessionConfig,
         record: SignedSessionRecord = SignedSessionRecord(),
         urlSession: URLSession = .shared,
         onBootstrap: (@Sendable () async throws -> String)? = nil,
-        onRefresh: (@Sendable () async throws -> Void)? = nil
+        onRefresh: (@Sendable () async throws -> Void)? = nil,
+        onLog: (@Sendable (String, String) -> Void)? = nil
     ) {
         self.config = config
         self.record = record
         self.session = urlSession
         self.onBootstrap = onBootstrap
         self.onRefresh = onRefresh
+        self.onLog = onLog
     }
 
     public func updateRecord(_ newRecord: SignedSessionRecord) {
@@ -612,7 +624,7 @@ public actor SignedSessionClient {
         var authRetried = false
 
         while true {
-            let (status, respURL, respBody, respHeaders) = try await performSignedRequest(
+            let (status, reqURL, respURL, respBody, respHeaders) = try await performSignedRequest(
                 method: upperMethod,
                 path: path,
                 body: body,
@@ -646,7 +658,7 @@ public actor SignedSessionClient {
                 let delay = ErrorContract.providerDelay(seconds: contract.retryAfterSeconds, attempt: 0)
                 if Date().timeIntervalSince(started) + delay < 50 {
                     try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
-                    let (rStatus, _, rBody, _) = try await performSignedRequest(
+                    let (rStatus, _, _, rBody, _) = try await performSignedRequest(
                         method: "POST",
                         path: config.endpoints.tickets,
                         body: saved.mintBody,
@@ -696,6 +708,7 @@ public actor SignedSessionClient {
             return SignedFetchResult(
                 statusCode: status,
                 ok: (200..<300).contains(status),
+                requestURL: reqURL,
                 url: respURL,
                 body: String(decoding: visibleBody, as: UTF8.self),
                 headers: respHeaders,
@@ -729,12 +742,19 @@ public actor SignedSessionClient {
         let data: Data
 
         while true {
-            var request = URLRequest(url: url)
+            var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
             request.httpMethod = "GET"
             request.setValue("application/json", forHTTPHeaderField: "Accept")
             request.setValue("Mornye/\(config.appVersion)", forHTTPHeaderField: "User-Agent")
 
-            let (respData, response) = try await session.data(for: request)
+            let (respData, response): (Data, URLResponse)
+            do {
+                (respData, response) = try await session.data(for: request)
+            } catch {
+                let detail = describeNetworkError(error, method: "GET", urlString: url.absoluteString)
+                onLog?("ERROR", "bootstrap failed: \(detail)")
+                throw SignedSessionError.invalidRoute(detail)
+            }
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
 
             if status == 429 {
@@ -756,7 +776,7 @@ public actor SignedSessionClient {
                 if status == 403 && contract.code == "CLOCK_SKEW" {
                     throw SignedSessionError.clockSkew
                 }
-                throw SignedSessionError.invalidRoute("bootstrap failed: HTTP \(status)")
+                throw SignedSessionError.invalidRoute("bootstrap failed: HTTP \(status) (\(url.absoluteString))")
             }
 
             data = respData
@@ -830,14 +850,21 @@ public actor SignedSessionClient {
         let body = try JSONSerialization.data(withJSONObject: payload)
 
         for attempt in 0..<3 {
-            var request = URLRequest(url: url)
+            var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
             request.httpMethod = "POST"
             request.httpBody = body
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.setValue("application/json", forHTTPHeaderField: "Accept")
             request.setValue("Mornye/\(config.appVersion)", forHTTPHeaderField: "User-Agent")
 
-            let (respData, response) = try await session.data(for: request)
+            let (respData, response): (Data, URLResponse)
+            do {
+                (respData, response) = try await session.data(for: request)
+            } catch {
+                let detail = describeNetworkError(error, method: "POST", urlString: url.absoluteString)
+                onLog?("ERROR", "exchange failed: \(detail)")
+                throw SignedSessionError.invalidRoute(detail)
+            }
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
             let contract = ErrorContract.parse(body: respData)
 
@@ -851,7 +878,7 @@ public actor SignedSessionClient {
                 if status == 403 && contract.code == "CLOCK_SKEW" {
                     throw SignedSessionError.clockSkew
                 }
-                throw SignedSessionError.invalidRoute("session exchange failed: HTTP \(status)")
+                throw SignedSessionError.invalidRoute("session exchange failed: HTTP \(status) (\(url.absoluteString))")
             }
 
             guard let obj = try? JSONSerialization.jsonObject(with: respData) as? [String: Any],
@@ -879,7 +906,7 @@ public actor SignedSessionClient {
             return
         }
         let body = try JSONSerialization.data(withJSONObject: ["install_id": record.installId])
-        let (status, _, respData, _) = try await performSignedRequest(
+        let (status, _, _, respData, _) = try await performSignedRequest(
             method: "POST",
             path: config.endpoints.refresh,
             body: body,
@@ -924,7 +951,7 @@ public actor SignedSessionClient {
         path: String,
         body: Data,
         extraHeaders: [String: String]
-    ) async throws -> (Int, String, Data, [String: String]) {
+    ) async throws -> (Int, String, String, Data, [String: String]) {
         guard let url = config.endpointURL(for: path) else {
             throw SignedSessionError.invalidRoute("invalid signed session URL: \(path)")
         }
@@ -964,19 +991,35 @@ public actor SignedSessionClient {
             merged["accept"] = "application/json"
         }
 
-        var request = URLRequest(url: url)
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
         request.httpMethod = method
         if !body.isEmpty { request.httpBody = body }
         for (k, v) in merged { request.setValue(v, forHTTPHeaderField: k) }
         request.setValue("Mornye/\(config.appVersion)", forHTTPHeaderField: "User-Agent")
 
-        let (data, response) = try await session.data(for: request)
+        onLog?("DEBUG", "REQUEST \(method) \(url.absoluteString) bodyBytes=\(body.count)")
+
+        let (data, response): (Data, URLResponse)
+        do {
+            (data, response) = try await session.data(for: request)
+        } catch {
+            let detail = describeNetworkError(error, method: method, urlString: url.absoluteString)
+            onLog?("ERROR", "SIGNED transport error: \(detail)")
+            throw SignedSessionError.invalidRoute(detail)
+        }
+
         let http = response as? HTTPURLResponse
         var respHeaders: [String: String] = [:]
         http?.allHeaderFields.forEach { key, val in
             respHeaders[String(describing: key)] = String(describing: val)
         }
-        return (http?.statusCode ?? 0, http?.url?.absoluteString ?? url.absoluteString, data, respHeaders)
+        return (
+            http?.statusCode ?? 0,
+            url.absoluteString,
+            http?.url?.absoluteString ?? url.absoluteString,
+            data,
+            respHeaders
+        )
     }
 
     private func parseSessionRecord(from obj: [String: Any]) -> SignedSessionRecord? {
