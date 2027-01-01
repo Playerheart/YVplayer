@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 struct ExtensionsAndDownloadsSheet: View {
@@ -445,6 +446,63 @@ struct ExtensionsAndDownloadsSheet: View {
                         }
                     }
                 }
+
+                Section("Подробный лог (запросы, ответы, JS)") {
+                    HStack {
+                        Text("Записей в памяти")
+                        Spacer()
+                        Text("\(runtime.debugLogEntries.count)")
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Button {
+                        do {
+                            let savedURL = try runtime.saveDebugLogToFile()
+                            localAlertMessage = "Лог сохранён: Documents/Logs/\(savedURL.lastPathComponent)"
+                        } catch {
+                            localAlertMessage = "Не удалось сохранить лог: \(error.localizedDescription)"
+                        }
+                    } label: {
+                        Label("Сохранить лог в файл", systemImage: "square.and.arrow.down")
+                    }
+
+                    if let savedURL = runtime.lastSavedLogURL {
+                        ShareLink(item: savedURL) {
+                            Label("Поделиться: \(savedURL.lastPathComponent)", systemImage: "square.and.arrow.up")
+                        }
+                    }
+
+                    Button {
+                        UIPasteboard.general.string = runtime.debugLogText()
+                        localAlertMessage = "Лог скопирован в буфер обмена."
+                    } label: {
+                        Label("Копировать лог", systemImage: "doc.on.doc")
+                    }
+                    .disabled(runtime.debugLogEntries.isEmpty)
+
+                    Button(role: .destructive) {
+                        runtime.clearDebugLog()
+                    } label: {
+                        Label("Очистить лог", systemImage: "trash")
+                    }
+                    .disabled(runtime.debugLogEntries.isEmpty)
+
+                    if runtime.debugLogEntries.isEmpty {
+                        Text("Журнал пока пуст. Выполните поиск или загрузку трека.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ScrollView([.vertical, .horizontal]) {
+                            Text(runtime.debugLogText())
+                                .font(.system(size: 11, design: .monospaced))
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(8)
+                        }
+                        .frame(minHeight: 180, maxHeight: 320)
+                        .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+                    }
+                }
             }
             .navigationTitle("Настройки реестра")
             .navigationBarTitleDisplayMode(.inline)
@@ -456,7 +514,8 @@ struct ExtensionsAndDownloadsSheet: View {
                 }
             }
         }
-        .presentationDetents([.medium])
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
     }
 
     private func runSearch() {
