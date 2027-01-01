@@ -1,16 +1,19 @@
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
+import Combine
 
 struct ExtensionsAndDownloadsSheet: View {
     @ObservedObject var store: ExtensionStore
     @ObservedObject var runtime: ExtensionRuntime
+    @ObservedObject var library: TrackLibraryStore
     let tracksDirectory: URL
     let onTrackDownloaded: (URL) async -> Void
 
     @Environment(\.dismiss) private var dismiss
 
     @State private var selectedTab: SheetTab = .search
+    @State private var selectedSort: SearchSortMode = .songs
     @State private var searchQuery = ""
     @State private var searchResults: [RemoteTrackCandidate] = []
     @State private var showFileImporter = false
@@ -22,12 +25,38 @@ struct ExtensionsAndDownloadsSheet: View {
     @State private var draftEndpoint = ""
     @State private var draftApiKey = ""
 
+    @State private var pendingDuplicate: DuplicatePromptContext?
+    @State private var duplicateCountdown = 10
+    @State private var duplicateTimerTask: Task<Void, Never>?
+
     private enum SheetTab: String, CaseIterable, Identifiable {
         case search = "Поиск"
         case installed = "Установленные"
         case registry = "Реестр"
 
         var id: String { rawValue }
+    }
+
+    private enum SearchSortMode: String, CaseIterable, Identifiable {
+        case songs = "Песни"
+        case albums = "Альбомы"
+        case year = "По году"
+
+        var id: String { rawValue }
+    }
+
+    private struct AlbumGroup: Identifiable {
+        let id: String
+        let title: String
+        let artist: String
+        let year: Int?
+        let tracks: [RemoteTrackCandidate]
+    }
+
+    private struct DuplicatePromptContext: Identifiable {
+        let id = UUID()
+        let candidate: RemoteTrackCandidate
+        let existingURL: URL
     }
 
     private var importContentTypes: [UTType] {
@@ -44,6 +73,48 @@ struct ExtensionsAndDownloadsSheet: View {
 
     private var unsupportedRegistryExtensions: [RegistryExtension] {
         store.registryExtensions.filter { !$0.isSupportedOniOS }
+    }
+
+    private var sortedSongs: [RemoteTrackCandidate] {
+        switch selectedSort {
+        case .songs:
+            return searchResults
+        case .albums:
+            return searchResults.sorted {
+                let cmp = $0.album.localizedCaseInsensitiveCompare($1.album)
+                if cmp == .orderedSame {
+                    return $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending
+                }
+                return cmp == .orderedAscending
+            }
+        case .year:
+            return searchResults.sorted {
+                let y0 = extractedYear(from: $0.album) ?? 0
+                let y1 = extractedYear(from: $1.album) ?? 0
+                if y0 != y1 {
+                    return y0 > y1
+                }
+                return $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending
+            }
+        }
+    }
+
+    private var albumGroups: [AlbumGroup] {
+        var buckets: [String: [RemoteTrackCandidate]] = [:]
+        for item in searchResults {
+            let albumName = item.album.trimmingCharacters(in: .whitespacesAndNewlines)
+            let key = albumName.isEmpty ? "Без альбома" : albumName
+            buckets[key, default: []].append(item)
+        }
+
+        return buckets.map { key, items in
+            let artist = items.first?.artist ?? "Неизвестный исполнитель"
+            let year = extractedYear(from: key)
+            return AlbumGroup(id: key, title: key, artist: artist, year: year, tracks: items)
+        }
+        .sorted {
+            $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending
+        }
     }
 
     var body: some View {
@@ -65,13 +136,22 @@ struct ExtensionsAndDownloadsSheet: View {
 
                 if let operation = runtime.activeOperationStatus {
                     HStack(spacing: 10) {
-                        ProgressView()
-                            .controlSize(.small)
+                        if let progress = runtime.activeDownloadProgress {
+                            DownloadProgressRing(progress: progress, size: 22, lineWidth: 2.2, showPercentText: false)
+                        } else {
+                            ProgressView()
+                                .controlSize(.small)
+                        }
                         Text(operation)
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                         Spacer(minLength: 0)
+                        if runtime.queuedDownloadCount > 0 {
+                            Text("В очереди: \(runtime.queuedDownloadCount)")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                        }
                     }
                     .padding(.horizontal, 16)
                     .padding(.bottom, 8)
@@ -141,6 +221,12 @@ struct ExtensionsAndDownloadsSheet: View {
             .sheet(item: $editingSettingsExtension) { ext in
                 extensionSettingsSheet(for: ext)
             }
+            .sheet(item: $pendingDuplicate, onDismiss: {
+                duplicateTimerTask?.cancel()
+                duplicateTimerTask = nil
+            }) { context in
+                duplicateDecisionSheet(for: context)
+            }
             .alert(
                 "Загрузки и плагины",
                 isPresented: Binding(
@@ -155,6 +241,91 @@ struct ExtensionsAndDownloadsSheet: View {
             .task {
                 if store.registryExtensions.isEmpty && !store.isLoadingRegistry {
                     await store.fetchRegistry()
+                }
+            }
+        }
+    }
+
+    private func duplicateDecisionSheet(for context: DuplicatePromptContext) -> some View {
+        NavigationStack {
+            VStack(spacing: 16) {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 40))
+                    .foregroundStyle(.green)
+
+                Text("Трек уже в библиотеке")
+                    .font(.headline)
+
+                Text("«\(context.candidate.title)» — \(context.candidate.artist)")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 16)
+
+                Text("Автоматически оставить оба через \(duplicateCountdown) сек.")
+                    .font(.footnote.monospacedDigit())
+                    .foregroundStyle(.secondary)
+
+                HStack(spacing: 12) {
+                    Button {
+                        duplicateTimerTask?.cancel()
+                        pendingDuplicate = nil
+                        enqueueSingle(context.candidate, replaceExistingURL: context.existingURL)
+                    } label: {
+                        Text("Заменить")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(.orange)
+
+                    Button {
+                        duplicateTimerTask?.cancel()
+                        pendingDuplicate = nil
+                        enqueueSingle(context.candidate, replaceExistingURL: nil)
+                    } label: {
+                        Text("Оставить оба")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 4)
+            }
+            .padding(.vertical, 20)
+            .navigationTitle("Повторная загрузка")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Отмена") {
+                        duplicateTimerTask?.cancel()
+                        pendingDuplicate = nil
+                    }
+                }
+            }
+        }
+        .presentationDetents([.height(270)])
+        .presentationDragIndicator(.visible)
+        .onAppear {
+            startDuplicateCountdown(for: context)
+        }
+    }
+
+    private func startDuplicateCountdown(for context: DuplicatePromptContext) {
+        duplicateTimerTask?.cancel()
+        duplicateCountdown = 10
+        duplicateTimerTask = Task {
+            for remaining in stride(from: 9, through: 0, by: -1) {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                if Task.isCancelled { return }
+                await MainActor.run {
+                    duplicateCountdown = remaining
+                }
+            }
+            if Task.isCancelled { return }
+            await MainActor.run {
+                if pendingDuplicate?.id == context.id {
+                    pendingDuplicate = nil
+                    enqueueSingle(context.candidate, replaceExistingURL: nil)
                 }
             }
         }
@@ -198,6 +369,33 @@ struct ExtensionsAndDownloadsSheet: View {
         return store.statusMessage ?? runtime.lastStatus
     }
 
+    private var sortBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(SearchSortMode.allCases) { mode in
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            selectedSort = mode
+                        }
+                    } label: {
+                        Text(mode.rawValue)
+                            .font(.caption.weight(selectedSort == mode ? .semibold : .regular))
+                            .foregroundStyle(selectedSort == mode ? Color.black : Color.primary)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(
+                                Capsule()
+                                    .fill(selectedSort == mode ? Color.white : Color.secondary.opacity(0.18))
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.bottom, 8)
+        }
+    }
+
     private var searchSection: some View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
@@ -222,7 +420,12 @@ struct ExtensionsAndDownloadsSheet: View {
                 .buttonStyle(.borderedProminent)
                 .disabled(runtime.isSearching || searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.enabledDownloadExtensions.isEmpty)
             }
-            .padding(16)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+
+            if !searchResults.isEmpty {
+                sortBar
+            }
 
             if store.enabledDownloadExtensions.isEmpty {
                 ContentUnavailableView(
@@ -236,58 +439,114 @@ struct ExtensionsAndDownloadsSheet: View {
                     systemImage: "arrow.down.circle",
                     description: Text("Активно плагинов загрузки: \(store.enabledDownloadExtensions.count).")
                 )
-            } else {
-                List(searchResults) { candidate in
-                    HStack(spacing: 12) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(candidate.title)
-                                .font(.body.weight(.medium))
-                                .lineLimit(1)
-
-                            Text(subtitle(for: candidate))
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-
-                            HStack(spacing: 6) {
-                                Text(candidate.qualityBadge)
-                                    .font(.caption2.weight(.semibold))
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(Color.secondary.opacity(0.18), in: Capsule())
-
-                                Text(candidate.extensionID)
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-
-                                if candidate.duration > 0 {
-                                    Text(formatDuration(candidate.duration))
+            } else if selectedSort == .albums {
+                List {
+                    ForEach(albumGroups) { group in
+                        Section {
+                            ForEach(group.tracks) { candidate in
+                                candidateRow(candidate)
+                            }
+                        } header: {
+                            HStack(spacing: 8) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(group.title)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.primary)
+                                        .textCase(nil)
+                                    Text(group.year != nil ? "\(group.artist) • \(group.year!) • \(group.tracks.count) трек." : "\(group.artist) • \(group.tracks.count) трек.")
                                         .font(.caption2)
                                         .foregroundStyle(.secondary)
+                                        .textCase(nil)
                                 }
+                                Spacer()
+                                Button {
+                                    enqueueAlbum(group.tracks)
+                                } label: {
+                                    Label("Скачать альбом", systemImage: "arrow.down.circle.fill")
+                                        .font(.caption.weight(.semibold))
+                                        .textCase(nil)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
                             }
-                        }
-
-                        Spacer(minLength: 8)
-
-                        if runtime.downloadingCandidateIDs.contains(candidate.id) {
-                            ProgressView()
-                        } else {
-                            Button {
-                                download(candidate)
-                            } label: {
-                                Image(systemName: "arrow.down.circle.fill")
-                                    .font(.system(size: 26))
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("Скачать \(candidate.title)")
                         }
                     }
-                    .padding(.vertical, 2)
+                }
+                .listStyle(.insetGrouped)
+            } else {
+                List(sortedSongs) { candidate in
+                    candidateRow(candidate)
                 }
                 .listStyle(.plain)
             }
         }
+    }
+
+    private func candidateRow(_ candidate: RemoteTrackCandidate) -> some View {
+        let isDownloading = runtime.downloadingCandidateIDs.contains(candidate.id)
+        let isActiveDownload = runtime.activeDownloadCandidateID == candidate.id
+        let existingURL = findExistingLibraryURL(for: candidate)
+
+        return HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(candidate.title)
+                    .font(.body.weight(.medium))
+                    .lineLimit(1)
+
+                Text(subtitle(for: candidate))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+
+                HStack(spacing: 6) {
+                    Text(candidate.qualityBadge)
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.secondary.opacity(0.18), in: Capsule())
+
+                    Text(candidate.extensionID)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+
+                    if candidate.duration > 0 {
+                        Text(formatDuration(candidate.duration))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+
+            Spacer(minLength: 8)
+
+            if isActiveDownload, let progress = runtime.activeDownloadProgress {
+                DownloadProgressRing(progress: progress, size: 34, lineWidth: 2.8, showPercentText: true)
+            } else if isDownloading {
+                Image(systemName: "clock.circle")
+                    .font(.system(size: 24))
+                    .foregroundStyle(.secondary)
+            } else if let existingURL {
+                Button {
+                    pendingDuplicate = DuplicatePromptContext(candidate: candidate, existingURL: existingURL)
+                } label: {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 26))
+                        .foregroundStyle(.green)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Уже в библиотеке, скачать повторно \(candidate.title)")
+            } else {
+                Button {
+                    enqueueSingle(candidate, replaceExistingURL: nil)
+                } label: {
+                    Image(systemName: "arrow.down.circle.fill")
+                        .font(.system(size: 26))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Скачать \(candidate.title)")
+            }
+        }
+        .padding(.vertical, 2)
     }
 
     private var installedSection: some View {
@@ -681,24 +940,45 @@ struct ExtensionsAndDownloadsSheet: View {
         }
     }
 
-    private func download(_ candidate: RemoteTrackCandidate, allowAutoVerify: Bool = true) {
-        Task {
-            do {
-                let savedURL = try await runtime.downloadTrack(
-                    candidate,
-                    to: tracksDirectory,
-                    store: store
-                )
-                await onTrackDownloaded(savedURL)
-            } catch SignedSessionError.verificationRequired {
+    private func enqueueSingle(_ candidate: RemoteTrackCandidate, replaceExistingURL: URL?, allowAutoVerify: Bool = true) {
+        runtime.enqueueDownloads(
+            [candidate],
+            to: tracksDirectory,
+            store: store,
+            replaceExistingURL: replaceExistingURL
+        ) { result in
+            switch result {
+            case .success(let savedURL):
+                Task {
+                    await onTrackDownloaded(savedURL)
+                }
+            case .failure(SignedSessionError.verificationRequired):
                 if allowAutoVerify {
                     verifySession(for: candidate.extensionID) {
-                        download(candidate, allowAutoVerify: false)
+                        enqueueSingle(candidate, replaceExistingURL: replaceExistingURL, allowAutoVerify: false)
                     }
                 } else {
                     runtime.lastStatus = "Требуется повторная проверка для \(candidate.extensionID)."
                 }
-            } catch {
+            case .failure(let error):
+                localAlertMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func enqueueAlbum(_ candidates: [RemoteTrackCandidate]) {
+        guard !candidates.isEmpty else { return }
+        runtime.enqueueDownloads(
+            candidates,
+            to: tracksDirectory,
+            store: store
+        ) { result in
+            switch result {
+            case .success(let savedURL):
+                Task {
+                    await onTrackDownloaded(savedURL)
+                }
+            case .failure(let error):
                 localAlertMessage = error.localizedDescription
             }
         }
@@ -725,6 +1005,35 @@ struct ExtensionsAndDownloadsSheet: View {
         }
     }
 
+    private func findExistingLibraryURL(for candidate: RemoteTrackCandidate) -> URL? {
+        let targetTitle = normalize(candidate.title)
+        let targetArtist = normalize(candidate.artist)
+        let expectedFileName = normalize("\(candidate.artist) - \(candidate.title)")
+
+        if let match = library.tracks.first(where: { track in
+            let titleMatch = normalize(track.title) == targetTitle
+            let artistMatch = normalize(track.artist) == targetArtist
+            let fileMatch = normalize((track.fileName as NSString).deletingPathExtension) == expectedFileName
+            return (titleMatch && artistMatch) || fileMatch
+        }) {
+            return library.fileURL(for: match)
+        }
+        return nil
+    }
+
+    private func normalize(_ value: String) -> String {
+        value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    private func extractedYear(from text: String) -> Int? {
+        guard let regex = try? NSRegularExpression(pattern: "\\b(19|20)\\d{2}\\b"),
+              let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+              let range = Range(match.range, in: text) else {
+            return nil
+        }
+        return Int(text[range])
+    }
+
     private func subtitle(for candidate: RemoteTrackCandidate) -> String {
         if candidate.album.isEmpty {
             return candidate.artist
@@ -737,5 +1046,36 @@ struct ExtensionsAndDownloadsSheet: View {
         let mins = total / 60
         let secs = total % 60
         return String(format: "%d:%02d", mins, secs)
+    }
+}
+
+struct DownloadProgressRing: View {
+    let progress: Double
+    var size: CGFloat = 34
+    var lineWidth: CGFloat = 2.8
+    var showPercentText: Bool = true
+    var tint: Color = .accentColor
+
+    private var clamped: Double {
+        max(0.0, min(1.0, progress))
+    }
+
+    var body: some View {
+        ZStack {
+            Circle()
+                .stroke(Color.secondary.opacity(0.25), lineWidth: lineWidth)
+            Circle()
+                .trim(from: 0, to: clamped)
+                .stroke(tint, style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
+                .rotationEffect(.degrees(-90))
+            if showPercentText {
+                Text("\(Int((clamped * 100).rounded()))%")
+                    .font(.system(size: max(8, size * 0.27), weight: .semibold).monospacedDigit())
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.6)
+            }
+        }
+        .frame(width: size, height: size)
+        .animation(.easeOut(duration: 0.15), value: clamped)
     }
 }
