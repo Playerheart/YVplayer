@@ -240,6 +240,53 @@ final class ExtensionStore: ObservableObject {
         return try? String(contentsOf: url, encoding: .utf8)
     }
 
+    func readSignedSessionConfig(for ext: InstalledExtension) -> SignedSessionConfig? {
+        guard let manifestRel = ext.manifestFileName else { return nil }
+        let url = folderURL(for: ext).appendingPathComponent(manifestRel)
+        guard let data = try? Data(contentsOf: url),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let raw = (root["signed_session"] as? [String: Any])
+                  ?? (root["signedSession"] as? [String: Any]) else {
+            return nil
+        }
+
+        let namespace = ((raw["namespace"] as? String) ?? ext.id)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let baseUrl = ((raw["base_url"] as? String) ?? (raw["baseUrl"] as? String) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !baseUrl.isEmpty else { return nil }
+
+        let ep = (raw["endpoints"] as? [String: Any]) ?? [:]
+        let endpoints = SignedSessionEndpoints(
+            tickets: (ep["tickets"] as? String) ?? "",
+            bootstrap: (ep["bootstrap"] as? String) ?? "/bootstrap",
+            challenge: (ep["challenge"] as? String) ?? "/challenge",
+            exchange: (ep["exchange"] as? String) ?? "/session/exchange",
+            refresh: (ep["refresh"] as? String) ?? ""
+        )
+
+        return SignedSessionConfig(
+            namespace: namespace,
+            baseUrl: baseUrl,
+            sharedDeviceVerification: (raw["shared_device_verification"] as? Bool)
+                ?? (raw["sharedDeviceVerification"] as? Bool) ?? false,
+            proofOfWork: (raw["proof_of_work"] as? Bool)
+                ?? (raw["proofOfWork"] as? Bool) ?? false,
+            appVersion: (raw["app_version"] as? String)
+                ?? (raw["appVersion"] as? String) ?? "ext-1.0",
+            platform: (raw["platform"] as? String) ?? "extension",
+            callbackUrl: (raw["callback_url"] as? String)
+                ?? (raw["callbackUrl"] as? String) ?? "mornye://session-grant",
+            schemeLabel: (raw["scheme_label"] as? String)
+                ?? (raw["schemeLabel"] as? String) ?? "SPOTIFLAC-HMAC-V1",
+            headerPrefix: (raw["header_prefix"] as? String)
+                ?? (raw["headerPrefix"] as? String) ?? "X-Sig-",
+            timeWindowSeconds: (raw["time_window_seconds"] as? Int)
+                ?? (raw["timeWindowSeconds"] as? Int) ?? 300,
+            endpoints: endpoints
+        )
+    }
+
     private func installArchiveData(
         _ archiveData: Data,
         archiveFileName: String,
