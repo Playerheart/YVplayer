@@ -67,7 +67,6 @@ final class ExtensionRuntime: ObservableObject {
             try fm.createDirectory(at: tracksDirectory, withIntermediateDirectories: true)
         }
 
-        // Если плагин вернул прямую ссылку (упрощённые плагины)
         if let directURL = URL(string: candidate.downloadURL),
            directURL.scheme == "https" || directURL.scheme == "http" {
             let saved = try await downloadDirectHTTP(
@@ -79,7 +78,6 @@ final class ExtensionRuntime: ObservableObject {
             return saved
         }
 
-        // Двухшаговый контракт Mornye: download(trackID, quality, outputPath, onProgress, options)
         let ext = store?.installedExtension(id: candidate.extensionID)
             ?? lastSearchExtensions[candidate.extensionID]
         guard let ext, let script = store?.readEntryScript(for: ext), !script.isEmpty else {
@@ -107,8 +105,6 @@ final class ExtensionRuntime: ObservableObject {
         return savedURL
     }
 
-    // MARK: - Direct HTTP fallback
-
     private func downloadDirectHTTP(
         url: URL,
         candidate: RemoteTrackCandidate,
@@ -131,8 +127,6 @@ final class ExtensionRuntime: ObservableObject {
         try fm.moveItem(at: tempURL, to: destinationURL)
         return destinationURL
     }
-
-    // MARK: - JS Execution
 
     private func executeSearch(
         query: String,
@@ -159,7 +153,6 @@ final class ExtensionRuntime: ObservableObject {
                     return
                 }
 
-                // Вызываем initialize({}), если зарегистрирован
                 _ = context.evaluateScript("""
                 (function() {
                     var ext = globalThis.__registeredExtension;
@@ -270,20 +263,21 @@ final class ExtensionRuntime: ObservableObject {
         }
     }
 
-    // MARK: - Mornye Host Bridge
-
     private func installHostBridge(into context: JSContext, extensionID: String) {
         let storagePrefix = "losslessplayer.ext.storage.\(extensionID)."
 
-        // registerExtension
         context.evaluateScript("""
         globalThis.__registeredExtension = null;
         function registerExtension(obj) {
             globalThis.__registeredExtension = obj || null;
         }
+        var gobackend = {
+            checkISRCExists: function() { return { exists: false, filePath: "" }; },
+            getAudioQuality: function() { return null; },
+            getLyricsLRC: function() { return null; }
+        };
         """)
 
-        // btoa / atob
         let btoa: @convention(block) (String) -> String = { input in
             Data(input.utf8).base64EncodedString()
         }
@@ -298,7 +292,6 @@ final class ExtensionRuntime: ObservableObject {
         }
         context.setObject(atob, forKeyedSubscript: "atob" as NSString)
 
-        // log + console
         let noopLog: @convention(block) (String) -> Void = { _ in }
         let logObj = JSValue(newObjectIn: context)
         for level in ["info", "warn", "error", "debug"] {
@@ -312,7 +305,6 @@ final class ExtensionRuntime: ObservableObject {
         }
         context.setObject(consoleObj, forKeyedSubscript: "console" as NSString)
 
-        // storage
         let storageGet: @convention(block) (String) -> String? = { key in
             UserDefaults.standard.string(forKey: storagePrefix + key)
         }
@@ -334,7 +326,6 @@ final class ExtensionRuntime: ObservableObject {
         };
         """)
 
-        // utils
         let sha256Block: @convention(block) (String) -> String = { input in
             let digest = SHA256.hash(data: Data(input.utf8))
             return digest.map { String(format: "%02x", $0) }.joined()
@@ -359,7 +350,6 @@ final class ExtensionRuntime: ObservableObject {
         };
         """)
 
-        // http (GET / POST)
         let httpRequest: @convention(block) (String, String, String?, String?) -> String = { method, urlString, body, headersJSON in
             guard let url = URL(string: urlString),
                   url.scheme == "https" || url.scheme == "http" else {
@@ -424,7 +414,6 @@ final class ExtensionRuntime: ObservableObject {
         };
         """)
 
-        // file (exists / delete / download / downloadSegments)
         let fileExists: @convention(block) (String) -> Bool = { path in
             FileManager.default.fileExists(atPath: path)
         }
@@ -456,7 +445,6 @@ final class ExtensionRuntime: ObservableObject {
         };
         """)
 
-        // fetch polyfill for simpler plugins
         context.evaluateScript("""
         function fetch(url, options) {
             var method = (options && options.method) ? String(options.method).toUpperCase() : "GET";
@@ -472,8 +460,6 @@ final class ExtensionRuntime: ObservableObject {
         }
         """)
     }
-
-    // MARK: - Sync File Helpers
 
     private static func syncDownloadFile(urlString: String, outputPath: String, headersJSON: String?) -> String {
         guard let url = URL(string: urlString), url.scheme == "https" || url.scheme == "http" else {
@@ -576,8 +562,6 @@ final class ExtensionRuntime: ObservableObject {
         return encodeJSON(["success": true])
     }
 
-    // MARK: - Candidate Parsing
-
     private static func parseCandidates(from data: Data, extensionID: String) -> [RemoteTrackCandidate] {
         guard let root = try? JSONSerialization.jsonObject(with: data) else { return [] }
 
@@ -594,7 +578,6 @@ final class ExtensionRuntime: ObservableObject {
         }
 
         return items.compactMap { item in
-            // Фильтруем альбомы/артистов/плейлисты, если вернулся смешанный поиск
             if let itemType = (item["item_type"] as? String)?.lowercased(),
                !itemType.isEmpty, itemType != "track" {
                 return nil
@@ -612,7 +595,6 @@ final class ExtensionRuntime: ObservableObject {
                 ?? (item["url"] as? String)
                 ?? ""
 
-            // В downloadURL сохраняем либо прямую ссылку, либо ID трека для 2-шагового download()
             let downloadTarget = directURL.isEmpty ? providerTrackID : directURL
             guard !downloadTarget.isEmpty else { return nil }
 
@@ -658,8 +640,6 @@ final class ExtensionRuntime: ObservableObject {
             )
         }
     }
-
-    // MARK: - Utilities
 
     private func resolvedFileExtension(
         for candidate: RemoteTrackCandidate,
