@@ -16,6 +16,23 @@ private final class WebAuthContextProvider: NSObject, ASWebAuthenticationPresent
     }
 }
 
+private struct PluginDownloadResult {
+    let filePath: String
+    let actualContainer: String?
+    let audioCodec: String?
+    let bitDepth: Int?
+    let sampleRate: Double?
+    let title: String?
+    let artist: String?
+    let album: String?
+    let releaseDate: String?
+    let genre: String?
+    let trackNumber: Int?
+    let totalTracks: Int?
+    let coverURL: String?
+    let lyrics: String?
+}
+
 @MainActor
 final class ExtensionRuntime: ObservableObject {
     struct QueuedDownloadItem: Identifiable {
@@ -66,6 +83,9 @@ final class ExtensionRuntime: ObservableObject {
     nonisolated(unsafe) private var pendingAuthState: [String: (authURL: String, callbackURL: String, state: String)] = [:]
     private var activeWebAuthSession: ASWebAuthenticationSession?
     private let webAuthContextProvider = WebAuthContextProvider()
+
+    nonisolated private let gatewayCacheLock = NSLock()
+    nonisolated(unsafe) private var gatewayUnavailableUntil: [String: Date] = [:]
 
     nonisolated private static let settingsPrefix = "losslessplayer.ext.settings."
     nonisolated private static let sessionConfigPrefix = "losslessplayer.ext.signedSession.config."
@@ -686,7 +706,7 @@ final class ExtensionRuntime: ObservableObject {
         appendLog(
             level: "INFO",
             category: "DOWNLOAD",
-            message: "Старт загрузки id=\(candidate.id), ext=\(candidate.extensionID), title=\"\(candidate.title)\", artist=\"\(candidate.artist)\", target=\"\(candidate.downloadURL)\", dir=\"\(tracksDirectory.path)\""
+            message: "Старт загрузки id=\(candidate.id), ext=\(candidate.extensionID), title=\"\(candidate.title)\", artist=\"\(candidate.artist)\", album=\"\(candidate.album)\", target=\"\(candidate.downloadURL)\", dir=\"\(tracksDirectory.path)\""
         )
 
         if !fm.fileExists(atPath: tracksDirectory.path) {
@@ -709,7 +729,9 @@ final class ExtensionRuntime: ObservableObject {
                 savedURL: saved,
                 baseName: baseName,
                 tracksDirectory: tracksDirectory,
-                replaceExistingURL: replaceExistingURL
+                replaceExistingURL: replaceExistingURL,
+                candidate: candidate,
+                pluginResult: nil
             )
             activeDownloadProgress = 1.0
             lastStatus = "Сохранено: \(saved.lastPathComponent)"
@@ -738,7 +760,7 @@ final class ExtensionRuntime: ObservableObject {
         let rawTrackID = candidate.downloadURL.isEmpty ? candidate.id : candidate.downloadURL
         activeDownloadProgress = 0.08
         activeOperationStatus = "Получение метаданных и ссылки (\(ext.displayName))..."
-        let savedPath = try await executePluginDownload(
+        let pluginResult = try await executePluginDownload(
             trackID: rawTrackID,
             quality: "LOSSLESS",
             outputPath: targetURL.path,
@@ -746,17 +768,25 @@ final class ExtensionRuntime: ObservableObject {
             ext: ext
         )
 
-        var savedURL = URL(fileURLWithPath: savedPath)
+        appendLog(
+            level: "INFO",
+            category: "DOWNLOAD",
+            message: "Ответ плагина: requestedOutput=\"\(targetURL.path)\", returnedFile=\"\(pluginResult.filePath)\", container=\(pluginResult.actualContainer ?? "nil"), codec=\(pluginResult.audioCodec ?? "nil"), bitDepth=\(pluginResult.bitDepth.map(String.init) ?? "nil"), sampleRate=\(pluginResult.sampleRate.map { String(Int($0)) } ?? "nil"), album=\"\(pluginResult.album ?? candidate.album)\", coverURL=\(pluginResult.coverURL ?? candidate.artworkURL ?? "nil"), lyricsLen=\(pluginResult.lyrics?.count ?? 0)"
+        )
+
+        var savedURL = URL(fileURLWithPath: pluginResult.filePath)
         savedURL = try await finalizeToALACIfNeeded(
             savedURL: savedURL,
             baseName: baseName,
             tracksDirectory: tracksDirectory,
-            replaceExistingURL: replaceExistingURL
+            replaceExistingURL: replaceExistingURL,
+            candidate: candidate,
+            pluginResult: pluginResult
         )
 
         activeDownloadProgress = 1.0
         lastStatus = "Сохранено: \(savedURL.lastPathComponent)"
-        appendLog(level: "INFO", category: "DOWNLOAD", message: "Сохранено плагином: \(savedURL.path)")
+        appendLog(level: "INFO", category: "DOWNLOAD", message: "Финальный файл готов: \(savedURL.path)")
         return savedURL
     }
 
@@ -764,11 +794,17 @@ final class ExtensionRuntime: ObservableObject {
         savedURL: URL,
         baseName: String,
         tracksDirectory: URL,
-        replaceExistingURL: URL?
+        replaceExistingURL: URL?,
+        candidate: RemoteTrackCandidate,
+        pluginResult: PluginDownloadResult?
     ) async throws -> URL {
         guard fm.fileExists(atPath: savedURL.path) else {
+            appendLog(level: "ERROR", category: "ALAC", message: "Исходный файл не найден: \(savedURL.path)")
             throw ExtensionError.fileWriteFailed("Итоговый файл не найден после загрузки.")
         }
+
+        let sourceSize = (try? fm.attributesOfItem(atPath: savedURL.path)[.size] as? Int64) ?? 0
+        appendLog(level: "INFO", category: "ALAC", message: "Старт финализации: source=\"\(savedURL.path)\", ext=\(savedURL.pathExtension.lowercased()), size=\(sourceSize) bytes")
 
         let destinationURL: URL
         if let replaceExistingURL {
@@ -780,7 +816,12 @@ final class ExtensionRuntime: ObservableObject {
         setDownloadProgress(0.88, status: "Конвертация в ALAC...")
 
         let isAlreadyALAC = await ALACConverterBridge.isALACFile(url: savedURL)
-        if isAlreadyALAC {
+        appendLog(level: "INFO", category: "ALAC", message: "Проверка кодека источника: isAlreadyALAC=\(isAlreadyALAC)")
+
+        let metadataItems = await buildMetadataItems(candidate: candidate, pluginResult: pluginResult)
+        appendLog(level: "INFO", category: "ALAC", message: "Подготовлено метаданных AVMetadataItem: \(metadataItems.count)")
+
+        if isAlreadyALAC && metadataItems.isEmpty {
             if savedURL.standardizedFileURL != destinationURL.standardizedFileURL {
                 if let replaceExistingURL, fm.fileExists(atPath: replaceExistingURL.path) {
                     try? fm.removeItem(at: replaceExistingURL)
@@ -791,13 +832,32 @@ final class ExtensionRuntime: ObservableObject {
                 try fm.moveItem(at: savedURL, to: destinationURL)
             }
             setDownloadProgress(0.98, status: "Финализация ALAC...")
+            appendLog(level: "INFO", category: "ALAC", message: "Файл уже ALAC без доп. тегов, перемещён в \(destinationURL.path)")
             return destinationURL
         }
 
         let tempOutputURL = tracksDirectory.appendingPathComponent(".alac_\(UUID().uuidString).m4a")
         defer { try? fm.removeItem(at: tempOutputURL) }
 
-        try await ALACConverterBridge.convertToALAC(sourceURL: savedURL, destinationURL: tempOutputURL)
+        do {
+            try await ALACConverterBridge.convertToALAC(
+                sourceURL: savedURL,
+                destinationURL: tempOutputURL,
+                hintedBitDepth: pluginResult?.bitDepth,
+                hintedSampleRate: pluginResult?.sampleRate,
+                metadata: metadataItems,
+                log: { [weak self] level, msg in
+                    self?.appendLog(level: level, category: "ALAC", message: msg)
+                }
+            )
+        } catch {
+            appendLog(level: "ERROR", category: "ALAC", message: "Сбой конвертации в ALAC: \(error.localizedDescription)")
+            throw error
+        }
+
+        let outputSize = (try? fm.attributesOfItem(atPath: tempOutputURL.path)[.size] as? Int64) ?? 0
+        let verifiedALAC = await ALACConverterBridge.isALACFile(url: tempOutputURL)
+        appendLog(level: verifiedALAC ? "INFO" : "WARN", category: "ALAC", message: "Проверка результата: verifiedALAC=\(verifiedALAC), size=\(outputSize) bytes, temp=\"\(tempOutputURL.lastPathComponent)\"")
 
         if savedURL.standardizedFileURL != destinationURL.standardizedFileURL {
             try? fm.removeItem(at: savedURL)
@@ -813,7 +873,70 @@ final class ExtensionRuntime: ObservableObject {
         try fm.moveItem(at: tempOutputURL, to: destinationURL)
 
         setDownloadProgress(0.98, status: "Финализация ALAC...")
+        appendLog(level: "INFO", category: "ALAC", message: "Финализация завершена: destination=\"\(destinationURL.path)\"")
         return destinationURL
+    }
+
+    private func buildMetadataItems(
+        candidate: RemoteTrackCandidate,
+        pluginResult: PluginDownloadResult?
+    ) async -> [AVMetadataItem] {
+        var items: [AVMetadataItem] = []
+
+        func addString(_ identifier: AVMetadataIdentifier, value: String?) {
+            let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !trimmed.isEmpty else { return }
+            let item = AVMutableMetadataItem()
+            item.identifier = identifier
+            item.value = trimmed as NSString
+            items.append(item)
+        }
+
+        addString(.commonIdentifierTitle, value: pluginResult?.title ?? candidate.title)
+        addString(.commonIdentifierArtist, value: pluginResult?.artist ?? candidate.artist)
+        addString(.commonIdentifierAlbumName, value: pluginResult?.album ?? candidate.album)
+        addString(.commonIdentifierCreationDate, value: pluginResult?.releaseDate ?? candidate.releaseDate)
+        addString(.iTunesMetadataUserGenre, value: pluginResult?.genre)
+        addString(.iTunesMetadataLyrics, value: pluginResult?.lyrics)
+
+        if let trackNumber = pluginResult?.trackNumber, trackNumber > 0 {
+            let total = pluginResult?.totalTracks ?? 0
+            let trkn = AVMutableMetadataItem()
+            trkn.identifier = .iTunesMetadataTrackNumber
+            trkn.dataType = kCMMetadataBaseDataType_RawData as String
+            var bytes: [UInt8] = [0, 0,
+                                  UInt8((trackNumber >> 8) & 0xFF), UInt8(trackNumber & 0xFF),
+                                  UInt8((total >> 8) & 0xFF), UInt8(total & 0xFF),
+                                  0, 0]
+            trkn.value = Data(bytes: &bytes, count: bytes.count) as NSData
+            items.append(trkn)
+        }
+
+        let coverURLString = (pluginResult?.coverURL ?? candidate.artworkURL)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let coverURLString, !coverURLString.isEmpty, let coverURL = URL(string: coverURLString) {
+            do {
+                var req = URLRequest(url: coverURL, cachePolicy: .returnCacheDataElseLoad, timeoutInterval: 10)
+                req.setValue("LosslessPlayer/1.0", forHTTPHeaderField: "User-Agent")
+                let (data, resp) = try await URLSession.shared.data(for: req)
+                if let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode), !data.isEmpty {
+                    let artwork = AVMutableMetadataItem()
+                    artwork.identifier = .commonIdentifierArtwork
+                    artwork.dataType = kCMMetadataBaseDataType_JPEG as String
+                    if let mime = http.mimeType?.lowercased(), mime.contains("png") {
+                        artwork.dataType = kCMMetadataBaseDataType_PNG as String
+                    }
+                    artwork.value = data as NSData
+                    items.append(artwork)
+                    appendLog(level: "INFO", category: "META", message: "Обложка загружена: \(data.count) bytes")
+                } else {
+                    appendLog(level: "WARN", category: "META", message: "Обложка не загружена (HTTP \((resp as? HTTPURLResponse)?.statusCode ?? 0))")
+                }
+            } catch {
+                appendLog(level: "WARN", category: "META", message: "Ошибка загрузки обложки: \(error.localizedDescription)")
+            }
+        }
+
+        return items
     }
 
     private func downloadDirectHTTP(
@@ -957,7 +1080,7 @@ final class ExtensionRuntime: ObservableObject {
         outputPath: String,
         script: String,
         ext: InstalledExtension
-    ) async throws -> String {
+    ) async throws -> PluginDownloadResult {
         try await withCheckedThrowingContinuation { continuation in
             workerQueue.async { [weak self] in
                 guard let self else {
@@ -1035,7 +1158,44 @@ final class ExtensionRuntime: ObservableObject {
 
                 let success = (dict["success"] as? Bool) ?? false
                 if success, let filePath = dict["file_path"] as? String, !filePath.isEmpty {
-                    continuation.resume(returning: filePath)
+                    let meta = (dict["metadata"] as? [String: Any]) ?? dict
+                    let intFrom: ([String: Any], String) -> Int? = { src, key in
+                        if let i = src[key] as? Int, i > 0 { return i }
+                        if let d = src[key] as? Double, d > 0 { return Int(d) }
+                        if let s = src[key] as? String, let i = Int(s), i > 0 { return i }
+                        return nil
+                    }
+                    let doubleFrom: ([String: Any], String) -> Double? = { src, key in
+                        if let d = src[key] as? Double, d > 0 { return d }
+                        if let i = src[key] as? Int, i > 0 { return Double(i) }
+                        if let s = src[key] as? String, let d = Double(s), d > 0 { return d }
+                        return nil
+                    }
+                    let strFrom: ([String: Any], [String]) -> String? = { src, keys in
+                        for k in keys {
+                            if let s = src[k] as? String, !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                return s
+                            }
+                        }
+                        return nil
+                    }
+                    let result = PluginDownloadResult(
+                        filePath: filePath,
+                        actualContainer: strFrom(dict, ["actual_container", "container"]),
+                        audioCodec: strFrom(dict, ["audio_codec", "codec"]),
+                        bitDepth: intFrom(dict, "bit_depth") ?? intFrom(meta, "bit_depth"),
+                        sampleRate: doubleFrom(dict, "sample_rate") ?? doubleFrom(meta, "sample_rate"),
+                        title: strFrom(meta, ["title", "name"]),
+                        artist: strFrom(meta, ["artist", "artist_name", "artists"]),
+                        album: strFrom(meta, ["album", "album_name"]),
+                        releaseDate: strFrom(meta, ["release_date", "releaseDate", "date"]),
+                        genre: strFrom(meta, ["genre"]),
+                        trackNumber: intFrom(meta, "track_number") ?? intFrom(meta, "trackNumber"),
+                        totalTracks: intFrom(meta, "total_tracks") ?? intFrom(meta, "totalTracks"),
+                        coverURL: strFrom(meta, ["cover_url", "artwork_url", "cover"]),
+                        lyrics: strFrom(meta, ["lyrics", "synced_lyrics", "lrc"]) ?? strFrom(dict, ["lyrics", "synced_lyrics", "lrc"])
+                    )
+                    continuation.resume(returning: result)
                 } else {
                     let errorType = (dict["error_type"] as? String) ?? ""
                     let message = (dict["error_message"] as? String) ?? "Не удалось скачать трек."
@@ -1188,7 +1348,21 @@ final class ExtensionRuntime: ObservableObject {
             }
 
             let upperMethod = method.uppercased()
-            var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
+            let isDeezerGateway = urlString.contains("deezer.com/ajax/gw-light.php")
+            let gatewayKey = "deezer.gw-light"
+
+            if isDeezerGateway, let self {
+                let blockedUntil = self.gatewayCacheLock.withLock { self.gatewayUnavailableUntil[gatewayKey] }
+                if let blockedUntil, blockedUntil > Date() {
+                    self.appendLog(level: "WARN", category: "HTTP:\(extensionID)", message: "SKIPPED \(upperMethod) \(urlString) (cached unreachable)")
+                    return Self.encodeJSON(["statusCode": 0, "body": "", "error": "Gateway temporarily skipped after timeout"])
+                }
+            }
+
+            let reqTimeout: TimeInterval = isDeezerGateway ? 4 : 20
+            let semTimeout: TimeInterval = isDeezerGateway ? 5 : 25
+
+            var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: reqTimeout)
             request.httpMethod = upperMethod
 
             if let headersJSON,
@@ -1231,11 +1405,19 @@ final class ExtensionRuntime: ObservableObject {
                 semaphore.signal()
             }
             task.resume()
-            let waitResult = semaphore.wait(timeout: .now() + 25)
+            let waitResult = semaphore.wait(timeout: .now() + semTimeout)
             let elapsedMs = Int(Date().timeIntervalSince(start) * 1000)
 
             if waitResult == .timedOut {
-                errorText = "Request timed out after 25s"
+                task.cancel()
+                errorText = "Request timed out after \(Int(semTimeout))s"
+            }
+
+            if isDeezerGateway, (errorText != nil || statusCode == 0), let self {
+                self.gatewayCacheLock.withLock {
+                    self.gatewayUnavailableUntil[gatewayKey] = Date().addingTimeInterval(600)
+                }
+                self.appendLog(level: "WARN", category: "HTTP:\(extensionID)", message: "Cached gw-light.php unreachable for 600s")
             }
 
             let resBodyPreview = self?.truncateForLog(bodyString, limit: bodyLimit) ?? bodyString
@@ -2029,6 +2211,16 @@ final class ExtensionRuntime: ObservableObject {
 }
 
 private enum ALACConverterBridge {
+    static func fourCCString(_ code: FourCharCode) -> String {
+        let bytes: [UInt8] = [
+            UInt8((code >> 24) & 0xFF),
+            UInt8((code >> 16) & 0xFF),
+            UInt8((code >> 8) & 0xFF),
+            UInt8(code & 0xFF)
+        ]
+        return String(bytes: bytes, encoding: .ascii) ?? String(format: "0x%08X", code)
+    }
+
     static func isALACFile(url: URL) async -> Bool {
         guard url.pathExtension.lowercased() == "m4a" else { return false }
         let asset = AVURLAsset(url: url)
@@ -2042,7 +2234,14 @@ private enum ALACConverterBridge {
         return subType == kAudioFormatAppleLossless
     }
 
-    static func convertToALAC(sourceURL: URL, destinationURL: URL) async throws {
+    static func convertToALAC(
+        sourceURL: URL,
+        destinationURL: URL,
+        hintedBitDepth: Int?,
+        hintedSampleRate: Double?,
+        metadata: [AVMetadataItem],
+        log: @escaping (String, String) -> Void
+    ) async throws {
         let fm = FileManager.default
         if fm.fileExists(atPath: destinationURL.path) {
             try fm.removeItem(at: destinationURL)
@@ -2051,24 +2250,30 @@ private enum ALACConverterBridge {
         let asset = AVURLAsset(url: sourceURL)
         let audioTracks = try await asset.loadTracks(withMediaType: .audio)
         guard let audioTrack = audioTracks.first else {
+            log("ERROR", "В исходном файле нет аудиодорожки: \(sourceURL.path)")
             throw ExtensionError.fileWriteFailed("В файле отсутствует аудиодорожка для конвертации в ALAC.")
         }
 
         let formatDescriptions = try await audioTrack.load(.formatDescriptions)
-        var sampleRate: Double = 44_100
+        var sampleRate: Double = (hintedSampleRate ?? 0) > 0 ? hintedSampleRate! : 44_100
         var channels: Int = 2
-        var bitDepth: Int = 16
+        var bitDepth: Int = (hintedBitDepth ?? 0) >= 24 ? 24 : 16
 
-        if let rawDesc = formatDescriptions.first,
-           let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(rawDesc)?.pointee {
-            if asbd.mSampleRate > 0 { sampleRate = asbd.mSampleRate }
-            if asbd.mChannelsPerFrame > 0 { channels = Int(asbd.mChannelsPerFrame) }
-            if asbd.mBitsPerChannel >= 24 {
-                bitDepth = 24
-            } else if asbd.mBitsPerChannel == 16 {
-                bitDepth = 16
-            } else if asbd.mBitsPerChannel == 32 {
-                bitDepth = 24
+        if let rawDesc = formatDescriptions.first {
+            let subType = CMFormatDescriptionGetMediaSubType(rawDesc)
+            if let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(rawDesc)?.pointee {
+                if asbd.mSampleRate > 0 { sampleRate = asbd.mSampleRate }
+                if asbd.mChannelsPerFrame > 0 { channels = Int(asbd.mChannelsPerFrame) }
+                if asbd.mBitsPerChannel >= 24 {
+                    bitDepth = 24
+                } else if asbd.mBitsPerChannel == 16 {
+                    bitDepth = 16
+                } else if asbd.mBitsPerChannel == 32 {
+                    bitDepth = 24
+                }
+                log("INFO", "ASBD источника: subType=\(fourCCString(subType)), sampleRate=\(asbd.mSampleRate), channels=\(asbd.mChannelsPerFrame), bitsPerChannel=\(asbd.mBitsPerChannel) -> target=\(bitDepth)bit/\(Int(sampleRate))Hz/\(channels)ch")
+            } else {
+                log("WARN", "ASBD пуст, subType=\(fourCCString(subType)) -> fallback \(bitDepth)bit/\(Int(sampleRate))Hz/\(channels)ch")
             }
         }
 
@@ -2083,11 +2288,15 @@ private enum ALACConverterBridge {
         let readerOutput = AVAssetReaderTrackOutput(track: audioTrack, outputSettings: readerOutputSettings)
         readerOutput.alwaysCopiesSampleData = false
         guard reader.canAdd(readerOutput) else {
+            log("ERROR", "reader.canAdd(readerOutput) == false")
             throw ExtensionError.fileWriteFailed("Не удалось настроить чтение аудиодорожки для ALAC.")
         }
         reader.add(readerOutput)
 
         let writer = try AVAssetWriter(outputURL: destinationURL, fileType: .m4a)
+        if !metadata.isEmpty {
+            writer.metadata = metadata
+        }
         let writerInputSettings: [String: Any] = [
             AVFormatIDKey: kAudioFormatAppleLossless,
             AVEncoderBitDepthHintKey: bitDepth,
@@ -2097,49 +2306,84 @@ private enum ALACConverterBridge {
         let writerInput = AVAssetWriterInput(mediaType: .audio, outputSettings: writerInputSettings)
         writerInput.expectsMediaDataInRealTime = false
         guard writer.canAdd(writerInput) else {
+            log("ERROR", "writer.canAdd(writerInput) == false")
             throw ExtensionError.fileWriteFailed("Не удалось настроить запись ALAC (.m4a).")
         }
         writer.add(writerInput)
 
         guard reader.startReading() else {
-            throw reader.error ?? ExtensionError.fileWriteFailed("Не удалось запустить чтение исходного файла.")
+            let err = reader.error ?? ExtensionError.fileWriteFailed("Не удалось запустить чтение исходного файла.")
+            log("ERROR", "reader.startReading() failed: \(err.localizedDescription)")
+            throw err
         }
         guard writer.startWriting() else {
-            throw writer.error ?? ExtensionError.fileWriteFailed("Не удалось запустить запись ALAC.")
+            let err = writer.error ?? ExtensionError.fileWriteFailed("Не удалось запустить запись ALAC.")
+            log("ERROR", "writer.startWriting() failed: \(err.localizedDescription)")
+            throw err
         }
         writer.startSession(atSourceTime: .zero)
+        log("INFO", "Старт транскодирования: \(sourceURL.lastPathComponent) -> \(destinationURL.lastPathComponent)")
 
         let queue = DispatchQueue(label: "losslessplayer.alac.transcode", qos: .userInitiated)
+        let lock = NSLock()
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            var finished = false
+            var didFinish = false
+            var sampleCount = 0
+
+            func complete(_ result: Result<Void, Error>) {
+                let shouldResume: Bool = lock.withLock {
+                    if didFinish { return false }
+                    didFinish = true
+                    return true
+                }
+                guard shouldResume else { return }
+                switch result {
+                case .success:
+                    continuation.resume(returning: ())
+                case .failure(let error):
+                    try? FileManager.default.removeItem(at: destinationURL)
+                    continuation.resume(throwing: error)
+                }
+            }
+
             writerInput.requestMediaDataWhenReady(on: queue) {
+                let alreadyDone = lock.withLock { didFinish }
+                if alreadyDone { return }
+
                 while writerInput.isReadyForMoreMediaData {
                     if let sampleBuffer = readerOutput.copyNextSampleBuffer() {
+                        sampleCount += 1
                         if !writerInput.append(sampleBuffer) {
+                            let writerErr = writer.error?.localizedDescription ?? "unknown"
+                            let readerErr = reader.error?.localizedDescription ?? "none"
+                            log("ERROR", "writerInput.append() failed на сэмпле #\(sampleCount): writerStatus=\(writer.status.rawValue), writerErr=\(writerErr), readerStatus=\(reader.status.rawValue), readerErr=\(readerErr)")
                             reader.cancelReading()
                             writer.cancelWriting()
-                            if !finished {
-                                finished = true
-                                let err = writer.error ?? ExtensionError.fileWriteFailed("Ошибка записи ALAC-сэмпла.")
-                                continuation.resume(throwing: err)
-                            }
+                            complete(.failure(writer.error ?? ExtensionError.fileWriteFailed("Ошибка записи ALAC-сэмпла.")))
                             return
                         }
                     } else {
+                        let shouldMark = lock.withLock {
+                            if didFinish { return false }
+                            return true
+                        }
+                        if !shouldMark { return }
+
                         writerInput.markAsFinished()
                         let readerStatus = reader.status
                         let readerError = reader.error
+                        log("INFO", "Чтение завершено: samples=\(sampleCount), readerStatus=\(readerStatus.rawValue), writerStatus=\(writer.status.rawValue). Вызов finishWriting()...")
+
                         writer.finishWriting {
-                            if finished { return }
-                            finished = true
                             if readerStatus == .failed {
-                                try? FileManager.default.removeItem(at: destinationURL)
-                                continuation.resume(throwing: readerError ?? ExtensionError.fileWriteFailed("Ошибка чтения исходного аудио."))
+                                log("ERROR", "reader failed после чтения: \(readerError?.localizedDescription ?? "unknown")")
+                                complete(.failure(readerError ?? ExtensionError.fileWriteFailed("Ошибка чтения исходного аудио.")))
                             } else if writer.status == .completed {
-                                continuation.resume(returning: ())
+                                log("INFO", "writer.finishWriting() completed, записано сэмплов: \(sampleCount)")
+                                complete(.success(()))
                             } else {
-                                try? FileManager.default.removeItem(at: destinationURL)
-                                continuation.resume(throwing: writer.error ?? ExtensionError.fileWriteFailed("Не удалось завершить запись ALAC."))
+                                log("ERROR", "writer.finishWriting() failed: status=\(writer.status.rawValue), error=\(writer.error?.localizedDescription ?? "unknown")")
+                                complete(.failure(writer.error ?? ExtensionError.fileWriteFailed("Не удалось завершить запись ALAC.")))
                             }
                         }
                         return
