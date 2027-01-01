@@ -28,12 +28,12 @@ final class ExtensionRuntime: ObservableObject {
     private let workerQueue = DispatchQueue(label: "losslessplayer.extension.runtime", qos: .userInitiated)
     private var lastSearchExtensions: [String: InstalledExtension] = [:]
 
-    private let logLock = NSLock()
-    private var rawLogEntries: [String] = []
-    private let maxLogEntries = 2000
+    nonisolated private let logLock = NSLock()
+    nonisolated(unsafe) private var rawLogEntries: [String] = []
+    nonisolated private let maxLogEntries = 2000
     nonisolated private let maxBodyLogLength = 8000
 
-    private let sessionLock = NSLock()
+    nonisolated private let sessionLock = NSLock()
     nonisolated(unsafe) private var signedSessionClients: [String: SignedSessionClient] = [:]
     nonisolated(unsafe) private var pendingAuthState: [String: (authURL: String, callbackURL: String, state: String)] = [:]
     private var activeWebAuthSession: ASWebAuthenticationSession?
@@ -79,9 +79,9 @@ final class ExtensionRuntime: ObservableObject {
         saveSignedSessionConfig(config, for: extensionID)
         let record = Self.loadSignedSessionRecord(for: extensionID)
         let client = SignedSessionClient(config: config, record: record)
-        sessionLock.lock()
-        signedSessionClients[extensionID] = client
-        sessionLock.unlock()
+        sessionLock.withLock {
+            signedSessionClients[extensionID] = client
+        }
         appendLog(level: "INFO", category: "SESSION:\(extensionID)", message: "Configured namespace=\(config.namespace), baseUrl=\(config.baseUrl)")
     }
 
@@ -101,9 +101,9 @@ final class ExtensionRuntime: ObservableObject {
             rec.clearSession()
             Self.saveSignedSessionRecord(rec, for: extensionID)
         }
-        sessionLock.lock()
-        pendingAuthState.removeValue(forKey: extensionID)
-        sessionLock.unlock()
+        sessionLock.withLock {
+            _ = pendingAuthState.removeValue(forKey: extensionID)
+        }
         if pendingVerificationExtensionID == extensionID {
             pendingVerificationURL = nil
             pendingVerificationExtensionID = nil
@@ -186,9 +186,9 @@ final class ExtensionRuntime: ObservableObject {
         try await client.completeGrant(grant)
         let updated = await client.currentRecord()
         Self.saveSignedSessionRecord(updated, for: extensionID)
-        sessionLock.lock()
-        pendingAuthState.removeValue(forKey: extensionID)
-        sessionLock.unlock()
+        sessionLock.withLock {
+            _ = pendingAuthState.removeValue(forKey: extensionID)
+        }
         if pendingVerificationExtensionID == extensionID {
             pendingVerificationURL = nil
             pendingVerificationExtensionID = nil
@@ -197,28 +197,25 @@ final class ExtensionRuntime: ObservableObject {
     }
 
     nonisolated private func getOrCreateSignedSessionClient(for extensionID: String) -> SignedSessionClient? {
-        sessionLock.lock()
-        if let existing = signedSessionClients[extensionID] {
-            sessionLock.unlock()
+        if let existing = sessionLock.withLock({ signedSessionClients[extensionID] }) {
             return existing
         }
-        sessionLock.unlock()
 
         guard let config = Self.loadSignedSessionConfig(for: extensionID) else {
             return nil
         }
         let record = Self.loadSignedSessionRecord(for: extensionID)
         let client = SignedSessionClient(config: config, record: record)
-        sessionLock.lock()
-        signedSessionClients[extensionID] = client
-        sessionLock.unlock()
+        sessionLock.withLock {
+            signedSessionClients[extensionID] = client
+        }
         return client
     }
 
     nonisolated private func storePendingAuth(_ value: (authURL: String, callbackURL: String, state: String), for extensionID: String) {
-        sessionLock.lock()
-        pendingAuthState[extensionID] = value
-        sessionLock.unlock()
+        sessionLock.withLock {
+            pendingAuthState[extensionID] = value
+        }
         Task { @MainActor [weak self] in
             self?.pendingVerificationURL = URL(string: value.authURL)
             self?.pendingVerificationExtensionID = extensionID
@@ -226,9 +223,9 @@ final class ExtensionRuntime: ObservableObject {
     }
 
     nonisolated private func cachedPendingAuth(for extensionID: String) -> (authURL: String, callbackURL: String, state: String)? {
-        sessionLock.lock()
-        defer { sessionLock.unlock() }
-        return pendingAuthState[extensionID]
+        sessionLock.withLock {
+            pendingAuthState[extensionID]
+        }
     }
 
     nonisolated private func saveSignedSessionConfig(_ config: SignedSessionConfig, for extensionID: String) {
@@ -321,17 +318,17 @@ final class ExtensionRuntime: ObservableObject {
     // MARK: - Logging
 
     func clearDebugLog() {
-        logLock.lock()
-        rawLogEntries.removeAll()
-        logLock.unlock()
+        logLock.withLock {
+            rawLogEntries.removeAll()
+        }
         debugLogEntries.removeAll()
         lastSavedLogURL = nil
     }
 
     func debugLogText() -> String {
-        logLock.lock()
-        let snapshot = rawLogEntries
-        logLock.unlock()
+        let snapshot = logLock.withLock {
+            rawLogEntries
+        }
         return snapshot.joined(separator: "\n")
     }
 
@@ -355,13 +352,13 @@ final class ExtensionRuntime: ObservableObject {
     nonisolated private func appendLog(level: String, category: String, message: String) {
         let stamp = Self.logTimestampFormatter.string(from: Date())
         let line = "[\(stamp)] [\(level)] [\(category)] \(message)"
-        logLock.lock()
-        rawLogEntries.append(line)
-        if rawLogEntries.count > maxLogEntries {
-            rawLogEntries.removeFirst(rawLogEntries.count - maxLogEntries)
+        let snapshot: [String] = logLock.withLock {
+            rawLogEntries.append(line)
+            if rawLogEntries.count > maxLogEntries {
+                rawLogEntries.removeFirst(rawLogEntries.count - maxLogEntries)
+            }
+            return rawLogEntries
         }
-        let snapshot = rawLogEntries
-        logLock.unlock()
         Task { @MainActor [weak self] in
             self?.debugLogEntries = snapshot
         }
@@ -910,9 +907,9 @@ final class ExtensionRuntime: ObservableObject {
                 self.saveSignedSessionConfig(config, for: extensionID)
                 let record = Self.loadSignedSessionRecord(for: extensionID)
                 let client = SignedSessionClient(config: config, record: record)
-                self.sessionLock.lock()
-                self.signedSessionClients[extensionID] = client
-                self.sessionLock.unlock()
+                self.sessionLock.withLock {
+                    self.signedSessionClients[extensionID] = client
+                }
                 self.appendLog(level: "INFO", category: "SESSION:\(extensionID)", message: "JS configured namespace=\(config.namespace)")
                 return Self.encodeJSON(["ok": true])
             } catch {
@@ -993,9 +990,9 @@ final class ExtensionRuntime: ObservableObject {
                     try await client.completeGrant(grant)
                     let rec = await client.currentRecord()
                     Self.saveSignedSessionRecord(rec, for: extensionID)
-                    self.sessionLock.lock()
-                    self.pendingAuthState.removeValue(forKey: extensionID)
-                    self.sessionLock.unlock()
+                    self.sessionLock.withLock {
+                        _ = self.pendingAuthState.removeValue(forKey: extensionID)
+                    }
                     result = Self.encodeJSON(["ok": true, "expires_at": rec.expiresAt])
                 } catch {
                     result = Self.encodeJSON(["ok": false, "error": error.localizedDescription])
@@ -1016,9 +1013,9 @@ final class ExtensionRuntime: ObservableObject {
                 rec.clearSession()
                 await client.updateRecord(rec)
                 Self.saveSignedSessionRecord(rec, for: extensionID)
-                self.sessionLock.lock()
-                self.pendingAuthState.removeValue(forKey: extensionID)
-                self.sessionLock.unlock()
+                self.sessionLock.withLock {
+                    _ = self.pendingAuthState.removeValue(forKey: extensionID)
+                }
                 sem.signal()
             }
             _ = sem.wait(timeout: .now() + 5)
