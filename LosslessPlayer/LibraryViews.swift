@@ -140,6 +140,7 @@ struct LibrarySheet: View {
                     ForEach(library.tracks) { track in
                         TrackRowView(
                             track: track,
+                            fileURL: library.fileURL(for: track),
                             isCurrent: audio.currentTrack?.id == track.id,
                             isFavorite: library.isFavorite(track),
                             onPlay: {
@@ -351,6 +352,7 @@ struct TrackCollectionView: View {
             ForEach(tracks) { track in
                 TrackRowView(
                     track: track,
+                    fileURL: library.fileURL(for: track),
                     isCurrent: audio.currentTrack?.id == track.id,
                     isFavorite: library.isFavorite(track),
                     onPlay: {
@@ -419,6 +421,7 @@ struct PlaylistDetailView: View {
                     ForEach(playlistTracks) { track in
                         TrackRowView(
                             track: track,
+                            fileURL: library.fileURL(for: track),
                             isCurrent: audio.currentTrack?.id == track.id,
                             isFavorite: library.isFavorite(track),
                             onPlay: {
@@ -470,12 +473,22 @@ struct PlaylistDetailView: View {
 
 struct TrackRowView: View {
     let track: TrackItem
+    var fileURL: URL? = nil
     let isCurrent: Bool
     let isFavorite: Bool
     let onPlay: () -> Void
     let onPlayNext: () -> Void
     let onAddToPlaylist: () -> Void
     let onDelete: () -> Void
+
+    @State private var detectedCodec: String?
+
+    private var bitrateKbps: Int? {
+        guard track.duration > 0, track.fileSizeBytes > 0 else { return nil }
+        let bps = (Double(track.fileSizeBytes) * 8.0) / track.duration
+        let kbps = Int((bps / 1000.0).rounded())
+        return kbps > 0 ? kbps : nil
+    }
 
     private var qualityBadgeText: String {
         let khz: String
@@ -485,9 +498,12 @@ struct TrackRowView: View {
         } else {
             khz = "44.1kHz"
         }
-        let ext = track.fileExtension.uppercased()
-        let prefix = (ext == "FLAC" || ext == "ALAC" || ext == "WAV" || ext == "AIFF" || ext == "AIF") ? "16bit" : ext
-        return "\(prefix)/\(khz)"
+        let codec = (detectedCodec ?? track.fileExtension).uppercased()
+        var parts = ["\(codec)/\(khz)"]
+        if let bitrateKbps {
+            parts.append("\(bitrateKbps) kbps")
+        }
+        return parts.joined(separator: " • ")
     }
 
     var body: some View {
@@ -531,6 +547,25 @@ struct TrackRowView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .task(id: fileURL?.path) {
+            guard detectedCodec == nil,
+                  let fileURL,
+                  fileURL.pathExtension.lowercased() == "m4a" else {
+                return
+            }
+            let asset = AVURLAsset(url: fileURL)
+            if let audioTracks = try? await asset.loadTracks(withMediaType: .audio),
+               let first = audioTracks.first,
+               let descriptions = try? await first.load(.formatDescriptions),
+               let desc = descriptions.first {
+                let subType = CMFormatDescriptionGetMediaSubType(desc)
+                if subType == kAudioFormatAppleLossless {
+                    detectedCodec = "ALAC"
+                } else if subType == kAudioFormatMPEG4AAC {
+                    detectedCodec = "AAC"
+                }
+            }
+        }
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
             Button(role: .destructive, action: onDelete) {
                 Image(systemName: "trash")
