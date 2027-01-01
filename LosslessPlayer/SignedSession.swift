@@ -119,6 +119,30 @@ private final class SignedSessionURLSessionDelegate: NSObject, URLSessionDataDel
     }
 }
 
+// MARK: - DataTask cancellation box
+
+private final class DataTaskBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var task: URLSessionTask?
+    private var cancelled = false
+
+    func set(_ task: URLSessionTask) {
+        lock.lock()
+        self.task = task
+        let shouldCancel = cancelled
+        lock.unlock()
+        if shouldCancel { task.cancel() }
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        let current = task
+        lock.unlock()
+        current?.cancel()
+    }
+}
+
 // MARK: - Config & Record
 
 public struct SignedSessionEndpoints: Codable, Sendable {
@@ -1011,6 +1035,7 @@ public actor SignedSessionClient {
 
     private func performDataTask(request: URLRequest) async throws -> (Data, URLResponse) {
         let session = self.session
+        let taskBox = DataTaskBox()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<(Data, URLResponse), Error>) in
                 let task = session.dataTask(with: request) { data, response, error in
@@ -1022,10 +1047,11 @@ public actor SignedSessionClient {
                         continuation.resume(throwing: SignedSessionError.invalidRoute("empty response"))
                     }
                 }
-                continuation.onTermination = { _ in task.cancel() }
+                taskBox.set(task)
                 task.resume()
             }
         } onCancel: {
+            taskBox.cancel()
         }
     }
 
