@@ -239,7 +239,7 @@ public enum SignedRequestSigner {
             message: Data("\(window):\(record.sessionId)".utf8)
         )
 
-        var components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
         let escapedPath = components?.percentEncodedPath.isEmpty == false
             ? components!.percentEncodedPath
             : "/"
@@ -500,6 +500,11 @@ public enum SignedSessionError: LocalizedError {
     }
 }
 
+public enum BootstrapResult: Sendable {
+    case sessionReady
+    case verificationRequired(authURL: String, callbackURL: String, state: String)
+}
+
 public struct SignedFetchResult: Sendable {
     public let statusCode: Int
     public let ok: Bool
@@ -574,16 +579,18 @@ public actor SignedSessionClient {
             throw SignedSessionError.missingTicket
         }
 
-        if !isTicketed && record.isRefreshDue(config: config), let onRefresh {
-            try? await onRefresh()
+        if !isTicketed && record.isRefreshDue(config: config) {
+            if let onRefresh {
+                try? await onRefresh()
+            } else {
+                try? await refresh()
+            }
         }
 
         if !record.isUsable() || record.generation == blockedGeneration {
-            if let onBootstrap {
-                let verifyURL = try await onBootstrap()
-                if !verifyURL.isEmpty {
-                    throw SignedSessionError.verificationRequired(verifyURL)
-                }
+            let verifyURL = try await runBootstrap()
+            if !verifyURL.isEmpty {
+                throw SignedSessionError.verificationRequired(verifyURL)
             }
             guard record.isUsable(), record.generation != blockedGeneration else {
                 throw SignedSessionError.unavailableSession
@@ -669,14 +676,14 @@ public actor SignedSessionClient {
             }
 
             let action = contract.gatewayAction(status: status)
-            if !action.isEmpty && sessionRetries < 1, let onBootstrap {
+            if !action.isEmpty && sessionRetries < 1 {
                 if action == "bootstrap_session" {
                     record.clearSession()
                     blockedGeneration = ""
                 } else if action == "verify" {
                     blockedGeneration = record.generation
                 }
-                let verifyURL = try await onBootstrap()
+                let verifyURL = try await runBootstrap()
                 if !verifyURL.isEmpty {
                     throw SignedSessionError.verificationRequired(verifyURL)
                 }
@@ -697,6 +704,221 @@ public actor SignedSessionClient {
         }
     }
 
+    public func bootstrap() async throws -> BootstrapResult {
+        if record.isUsable() && record.generation != blockedGeneration {
+            return .sessionReady
+        }
+        if record.installId.trimmingCharacters(in: .whitespaces).isEmpty {
+            record.installId = randomHex(byteCount: 16)
+        }
+
+        guard let baseURL = config.endpointURL(for: config.endpoints.bootstrap),
+              var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
+            throw SignedSessionError.invalidRoute("invalid bootstrap URL")
+        }
+        components.queryItems = [
+            URLQueryItem(name: "app_version", value: config.appVersion),
+            URLQueryItem(name: "install_id", value: record.installId)
+        ]
+        guard let url = components.url else {
+            throw SignedSessionError.invalidRoute("cannot build bootstrap URL")
+        }
+
+        let started = Date()
+        var attempt = 0
+        let data: Data
+
+        while true {
+            var request = URLRequest(url: url)
+            request.httpMethod = "GET"
+            request.setValue("application/json", forHTTPHeaderField: "Accept")
+            request.setValue("Mornye/\(config.appVersion)", forHTTPHeaderField: "User-Agent")
+
+            let (respData, response) = try await session.data(for: request)
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+
+            if status == 429 {
+                let contract = ErrorContract.parse(body: respData)
+                if contract.code != "V2_BUSY" {
+                    throw SignedSessionError.invalidRoute("GATEWAY_RATE_LIMITED")
+                }
+                let delay = ErrorContract.providerDelay(seconds: contract.retryAfterSeconds, attempt: attempt)
+                if !contract.busy(status: 429) || attempt >= 2 || Date().timeIntervalSince(started) + delay >= 25 {
+                    throw SignedSessionError.invalidRoute("SERVER_BUSY")
+                }
+                try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                attempt += 1
+                continue
+            }
+
+            if !(200..<300).contains(status) {
+                let contract = ErrorContract.parse(body: respData)
+                if status == 403 && contract.code == "CLOCK_SKEW" {
+                    throw SignedSessionError.clockSkew
+                }
+                throw SignedSessionError.invalidRoute("bootstrap failed: HTTP \(status)")
+            }
+
+            data = respData
+            break
+        }
+
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw SignedSessionError.invalidRoute("invalid bootstrap JSON")
+        }
+
+        if let session = parseSessionRecord(from: obj),
+           !session.sessionId.isEmpty || !session.sessionSecret.isEmpty {
+            guard session.isUsable(), parseISO8601(session.expiresAt) != nil else {
+                throw SignedSessionError.invalidRoute("invalid or expired bootstrap session")
+            }
+            record.sessionId = session.sessionId
+            record.sessionSecret = session.sessionSecret
+            record.expiresAt = session.expiresAt
+            record.refreshAfter = session.refreshAfter
+            record.capabilities = session.capabilities
+            blockedGeneration = ""
+            return .sessionReady
+        }
+
+        var authURL = (obj["auth_url"] as? String) ?? ""
+        if authURL.isEmpty {
+            authURL = (obj["challenge_url"] as? String) ?? ""
+        }
+        let challengeId = (obj["challenge_id"] as? String) ?? ""
+        var state = randomHex(byteCount: 16)
+
+        if let parsed = URLComponents(string: authURL),
+           let serverState = parsed.queryItems?.first(where: { $0.name == "state" })?.value,
+           !serverState.trimmingCharacters(in: .whitespaces).isEmpty {
+            state = serverState.trimmingCharacters(in: .whitespaces)
+        } else if !authURL.isEmpty, var parsed = URLComponents(string: authURL) {
+            var items = parsed.queryItems ?? []
+            items.append(URLQueryItem(name: "state", value: state))
+            parsed.queryItems = items
+            authURL = parsed.string ?? authURL
+        }
+
+        let callbackURL = withQuery(config.callbackUrl, items: [("state", state)]) ?? config.callbackUrl
+        if authURL.isEmpty && !challengeId.isEmpty {
+            let cb = withQuery(config.callbackUrl, items: [("cb_version", "v2grant"), ("state", state)]) ?? config.callbackUrl
+            if let baseChallenge = config.endpointURL(for: config.endpoints.challenge)?.absoluteString {
+                authURL = withQuery(baseChallenge, items: [("id", challengeId), ("cb", cb)]) ?? ""
+            }
+        }
+
+        guard !authURL.isEmpty else {
+            throw SignedSessionError.invalidRoute("bootstrap returned no session or challenge")
+        }
+        return .verificationRequired(authURL: authURL, callbackURL: callbackURL, state: state)
+    }
+
+    public func completeGrant(_ grant: String) async throws {
+        guard let url = config.endpointURL(for: config.endpoints.exchange) else {
+            throw SignedSessionError.invalidRoute("invalid exchange URL")
+        }
+        if record.installId.trimmingCharacters(in: .whitespaces).isEmpty {
+            record.installId = randomHex(byteCount: 16)
+        }
+
+        let payload: [String: String] = [
+            "grant": grant,
+            "install_id": record.installId,
+            "app_version": config.appVersion,
+            "platform": config.platform
+        ]
+        let body = try JSONSerialization.data(withJSONObject: payload)
+
+        for attempt in 0..<3 {
+            var request = URLRequest(url: url)
+            request.httpMethod = "POST"
+            request.httpBody = body
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.setValue("application/json", forHTTPHeaderField: "Accept")
+            request.setValue("Mornye/\(config.appVersion)", forHTTPHeaderField: "User-Agent")
+
+            let (respData, response) = try await session.data(for: request)
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            let contract = ErrorContract.parse(body: respData)
+
+            if contract.busy(status: status) && contract.retryAfterSeconds < 30 && attempt < 2 {
+                let delay = ErrorContract.providerDelay(seconds: contract.retryAfterSeconds, attempt: attempt)
+                try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                continue
+            }
+
+            if !(200..<300).contains(status) {
+                if status == 403 && contract.code == "CLOCK_SKEW" {
+                    throw SignedSessionError.clockSkew
+                }
+                throw SignedSessionError.invalidRoute("session exchange failed: HTTP \(status)")
+            }
+
+            guard let obj = try? JSONSerialization.jsonObject(with: respData) as? [String: Any],
+                  let exchanged = parseSessionRecord(from: obj),
+                  exchanged.isUsable(),
+                  parseISO8601(exchanged.expiresAt) != nil else {
+                throw SignedSessionError.invalidRoute("session exchange response missing session fields")
+            }
+
+            record.sessionId = exchanged.sessionId
+            record.sessionSecret = exchanged.sessionSecret
+            record.expiresAt = exchanged.expiresAt
+            record.refreshAfter = exchanged.refreshAfter
+            record.capabilities = exchanged.capabilities
+            blockedGeneration = ""
+            return
+        }
+        throw SignedSessionError.invalidRoute("session exchange did not complete")
+    }
+
+    public func refresh() async throws {
+        guard !config.endpoints.refresh.isEmpty,
+              record.isRefreshDue(config: config),
+              record.generation != blockedGeneration else {
+            return
+        }
+        let body = try JSONSerialization.data(withJSONObject: ["install_id": record.installId])
+        let (status, _, respData, _) = try await performSignedRequest(
+            method: "POST",
+            path: config.endpoints.refresh,
+            body: body,
+            extraHeaders: [:]
+        )
+        guard (200..<300).contains(status) else {
+            throw SignedSessionError.invalidRoute("session refresh failed: HTTP \(status)")
+        }
+        guard let obj = try? JSONSerialization.jsonObject(with: respData) as? [String: Any],
+              let refreshed = parseSessionRecord(from: obj) else {
+            throw SignedSessionError.invalidRoute("invalid session refresh response")
+        }
+        if refreshed.sessionId.isEmpty != refreshed.sessionSecret.isEmpty {
+            throw SignedSessionError.invalidRoute("invalid session refresh response")
+        }
+        if !refreshed.expiresAt.isEmpty {
+            guard let exp = parseISO8601(refreshed.expiresAt), exp > Date() else {
+                throw SignedSessionError.invalidRoute("expired session refresh response")
+            }
+            record.expiresAt = refreshed.expiresAt
+        }
+        if !refreshed.refreshAfter.isEmpty { record.refreshAfter = refreshed.refreshAfter }
+        if !refreshed.sessionId.isEmpty { record.sessionId = refreshed.sessionId }
+        if !refreshed.sessionSecret.isEmpty { record.sessionSecret = refreshed.sessionSecret }
+        if !refreshed.capabilities.isEmpty { record.capabilities = refreshed.capabilities }
+    }
+
+    private func runBootstrap() async throws -> String {
+        if let onBootstrap {
+            return try await onBootstrap()
+        }
+        switch try await bootstrap() {
+        case .sessionReady:
+            return ""
+        case .verificationRequired(let authURL, _, _):
+            return authURL
+        }
+    }
+
     private func performSignedRequest(
         method: String,
         path: String,
@@ -706,21 +928,46 @@ public actor SignedSessionClient {
         guard let url = config.endpointURL(for: path) else {
             throw SignedSessionError.invalidRoute("invalid signed session URL: \(path)")
         }
-        var request = URLRequest(url: url)
-        request.httpMethod = method
-        if !body.isEmpty {
-            request.httpBody = body
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        }
+
         let signed = try SignedRequestSigner.signedHeaders(
             config: config,
             record: record,
             method: method,
             url: url,
-            body: body
+            body: body,
+            nonce: randomHex(byteCount: 12)
         )
-        for (k, v) in signed { request.setValue(v, forHTTPHeaderField: k) }
-        for (k, v) in extraHeaders { request.setValue(v, forHTTPHeaderField: k) }
+
+        var merged: [String: String] = [:]
+        for (k, v) in signed { merged[k.lowercased()] = v }
+        if !body.isEmpty {
+            merged["content-type"] = "application/json"
+        }
+
+        for (rawKey, value) in extraHeaders {
+            let key = rawKey.lowercased()
+            let forbidden = (merged[key] != nil && key != "content-type")
+                || key.hasPrefix("x-mornye-device-")
+                || key.hasPrefix("x-mornye-pow")
+                || key == "x-mornye-auth-intent"
+                || key == "x-mornye-package-sha256"
+                || key == "host"
+                || key == "content-length"
+                || key == "transfer-encoding"
+            if forbidden {
+                throw SignedSessionError.invalidRoute("cannot override signed request headers")
+            }
+            merged[key] = value
+        }
+
+        if merged["accept"] == nil {
+            merged["accept"] = "application/json"
+        }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = method
+        if !body.isEmpty { request.httpBody = body }
+        for (k, v) in merged { request.setValue(v, forHTTPHeaderField: k) }
         request.setValue("Mornye/\(config.appVersion)", forHTTPHeaderField: "User-Agent")
 
         let (data, response) = try await session.data(for: request)
@@ -730,6 +977,34 @@ public actor SignedSessionClient {
             respHeaders[String(describing: key)] = String(describing: val)
         }
         return (http?.statusCode ?? 0, http?.url?.absoluteString ?? url.absoluteString, data, respHeaders)
+    }
+
+    private func parseSessionRecord(from obj: [String: Any]) -> SignedSessionRecord? {
+        var lower: [String: Any] = [:]
+        for (k, v) in obj { lower[k.lowercased()] = v }
+        let refreshAfter = (lower["refresh_after"] as? String) ?? ""
+        if !refreshAfter.isEmpty && parseISO8601(refreshAfter) == nil {
+            return nil
+        }
+        return SignedSessionRecord(
+            installId: record.installId,
+            sessionId: (lower["session_id"] as? String) ?? "",
+            sessionSecret: (lower["session_secret"] as? String) ?? "",
+            expiresAt: (lower["expires_at"] as? String) ?? "",
+            refreshAfter: refreshAfter,
+            capabilities: (lower["capabilities"] as? [String]) ?? []
+        )
+    }
+
+    private func withQuery(_ urlString: String, items: [(String, String)]) -> String? {
+        guard var components = URLComponents(string: urlString) else { return nil }
+        var queryItems = components.queryItems ?? []
+        for (name, value) in items {
+            queryItems.removeAll { $0.name == name }
+            queryItems.append(URLQueryItem(name: name, value: value))
+        }
+        components.queryItems = queryItems
+        return components.string
     }
 
     private func extractTicketId(from data: Data) -> String? {
