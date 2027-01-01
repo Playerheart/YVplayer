@@ -63,7 +63,19 @@ struct ExtensionsAndDownloadsSheet: View {
                     verificationBanner(for: extID)
                 }
 
-                if let status = activeStatusBanner {
+                if let operation = runtime.activeOperationStatus {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text(operation)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 8)
+                } else if let status = activeStatusBanner {
                     Text(status)
                         .font(.footnote)
                         .foregroundStyle(.secondary)
