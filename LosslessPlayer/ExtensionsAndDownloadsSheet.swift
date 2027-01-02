@@ -1,47 +1,25 @@
 import SwiftUI
-import UIKit
 import UniformTypeIdentifiers
-import Combine
-
-@MainActor
-private final class DownloadsSheetState: ObservableObject {
-    static let shared = DownloadsSheetState()
-
-    @Published var selectedTab: ExtensionsAndDownloadsSheet.SheetTab = .search
-    @Published var selectedSort: ExtensionsAndDownloadsSheet.SearchSortMode = .songs
-    @Published var searchQuery = ""
-    @Published var searchResults: [RemoteTrackCandidate] = []
-
-    private init() {}
-}
 
 struct ExtensionsAndDownloadsSheet: View {
     @ObservedObject var store: ExtensionStore
     @ObservedObject var runtime: ExtensionRuntime
-    @ObservedObject var library: TrackLibraryStore
     let tracksDirectory: URL
-    let onTrackDownloaded: (URL) async -> Void
+    var onTrackDownloaded: ((URL) -> Void)?
 
     @Environment(\.dismiss) private var dismiss
-    @ObservedObject private var uiState = DownloadsSheetState.shared
 
-    @State private var showFileImporter = false
-    @State private var showRegistrySettings = false
-    @State private var localAlertMessage: String?
-    @State private var isVerifying = false
+    @State private var selectedTab: SheetTab = .search
+    @State private var searchQuery = ""
+    @State private var searchResults: [RemoteTrackCandidate] = []
+    @State private var candidateForOptions: RemoteTrackCandidate?
+    @State private var activeFailureInfo: DownloadFailureInfo?
+    @State private var showDebugLog = false
+    @State private var settingsExtension: InstalledExtension?
+    @State private var verificationError: String?
+    @State private var showVerificationAlert = false
 
-    @State private var editingSettingsExtension: InstalledExtension?
-    @State private var draftEndpoint = ""
-    @State private var draftApiKey = ""
-
-    @State private var pendingDuplicate: DuplicatePromptContext?
-    @State private var duplicateCountdown = 10
-    @State private var duplicateTimerTask: Task<Void, Never>?
-
-    @State private var qualityPromptCandidate: RemoteTrackCandidate?
-    @State private var inspectedErrorInfo: DownloadFailureInfo?
-
-    fileprivate enum SheetTab: String, CaseIterable, Identifiable {
+    enum SheetTab: String, CaseIterable, Identifiable {
         case search = "Поиск"
         case installed = "Установленные"
         case registry = "Реестр"
@@ -49,1357 +27,943 @@ struct ExtensionsAndDownloadsSheet: View {
         var id: String { rawValue }
     }
 
-    fileprivate enum SearchSortMode: String, CaseIterable, Identifiable {
-        case songs = "Песни"
-        case albums = "Альбомы"
-        case year = "По году"
-
-        var id: String { rawValue }
-    }
-
-    private struct AlbumGroup: Identifiable {
-        let id: String
-        let title: String
-        let artist: String
-        let year: Int?
-        let tracks: [RemoteTrackCandidate]
-    }
-
-    private struct DuplicatePromptContext: Identifiable {
-        let id = UUID()
-        let candidate: RemoteTrackCandidate
-        let existingURL: URL
-    }
-
-    private var importContentTypes: [UTType] {
-        var types: [UTType] = [.zip, .data]
-        if let sflx = UTType(filenameExtension: "sflx") {
-            types.insert(sflx, at: 0)
-        }
-        return types
-    }
-
-    private var supportedRegistryExtensions: [RegistryExtension] {
-        store.registryExtensions.filter { $0.isSupportedOniOS }
-    }
-
-    private var unsupportedRegistryExtensions: [RegistryExtension] {
-        store.registryExtensions.filter { !$0.isSupportedOniOS }
-    }
-
-    private var sortedSongs: [RemoteTrackCandidate] {
-        switch uiState.selectedSort {
-        case .songs:
-            return uiState.searchResults
-        case .albums:
-            return uiState.searchResults.sorted {
-                let cmp = $0.album.localizedCaseInsensitiveCompare($1.album)
-                if cmp == .orderedSame {
-                    return $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending
-                }
-                return cmp == .orderedAscending
-            }
-        case .year:
-            return uiState.searchResults.sorted {
-                let y0 = releaseYear(for: $0) ?? 0
-                let y1 = releaseYear(for: $1) ?? 0
-                if y0 != y1 {
-                    return y0 > y1
-                }
-                return $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending
-            }
-        }
-    }
-
-    private var albumGroups: [AlbumGroup] {
-        var buckets: [String: [RemoteTrackCandidate]] = [:]
-        for item in uiState.searchResults {
-            let albumName = item.album.trimmingCharacters(in: .whitespacesAndNewlines)
-            let key = albumName.isEmpty ? "Без альбома" : albumName
-            buckets[key, default: []].append(item)
-        }
-
-        return buckets.map { key, items in
-            let artist = items.first?.artist ?? "Неизвестный исполнитель"
-            let year = items.compactMap { releaseYear(for: $0) }.first ?? extractedYear(from: key)
-            return AlbumGroup(id: key, title: key, artist: artist, year: year, tracks: items)
-        }
-        .sorted {
-            $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending
-        }
-    }
-
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                Picker("Раздел", selection: $uiState.selectedTab) {
+                Picker("Раздел", selection: $selectedTab) {
                     ForEach(SheetTab.allCases) { tab in
                         Text(tab.rawValue).tag(tab)
                     }
                 }
                 .pickerStyle(.segmented)
-                .padding(.horizontal, 16)
-                .padding(.top, 8)
-                .padding(.bottom, 10)
+                .padding(.horizontal)
+                .padding(.vertical, 8)
 
-                if let extID = runtime.pendingVerificationExtensionID {
-                    verificationBanner(for: extID)
+                if let status = runtime.activeOperationStatus {
+                    activeOperationBanner(status: status)
                 }
 
-                if let operation = runtime.activeOperationStatus {
-                    HStack(spacing: 10) {
-                        if let progress = runtime.activeDownloadProgress {
-                            DownloadProgressRing(progress: progress, size: 22, lineWidth: 2.2, showPercentText: false)
-                        } else {
-                            ProgressView()
-                                .controlSize(.small)
-                        }
-                        Text(operation)
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                        Spacer(minLength: 0)
-                        if runtime.queuedDownloadCount > 0 {
-                            Text("В очереди: \(runtime.queuedDownloadCount)")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(.secondary)
-                        }
+                if let previewError = runtime.previewError {
+                    errorBanner(message: previewError) {
+                        runtime.clearPreviewCache()
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 8)
-                } else if let status = activeStatusBanner {
-                    Text(status)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 16)
-                        .padding(.bottom, 8)
                 }
 
                 Divider()
 
-                switch uiState.selectedTab {
+                switch selectedTab {
                 case .search:
-                    searchSection
+                    searchTabView
                 case .installed:
-                    installedSection
+                    installedTabView
                 case .registry:
-                    registrySection
+                    registryTabView
                 }
             }
-            .navigationTitle("Загрузки")
+            .navigationTitle("Загрузка и плагины")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button("Закрыть") {
+                    Button {
+                        showDebugLog = true
+                    } label: {
+                        Image(systemName: "doc.text.magnifyingglass")
+                    }
+                    .accessibilityLabel("Лог плагинов")
+                }
+
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Готово") {
+                        runtime.stopPreview()
                         dismiss()
                     }
                 }
-                ToolbarItemGroup(placement: .topBarTrailing) {
-                    Button {
-                        showFileImporter = true
-                    } label: {
-                        Image(systemName: "doc.badge.plus")
-                    }
-                    .accessibilityLabel("Импорт .sflx")
-
-                    Button {
-                        showRegistrySettings = true
-                    } label: {
-                        Image(systemName: "slider.horizontal.3")
-                    }
-                    .accessibilityLabel("Настройки реестра")
+            }
+            .sheet(item: $candidateForOptions) { candidate in
+                DownloadOptionsSheet(
+                    candidate: candidate,
+                    store: store,
+                    defaultQuality: runtime.selectedDownloadQuality,
+                    defaultAutoFallback: runtime.autoFallbackEnabled
+                ) { quality, preferredExtID, allowFallback in
+                    runtime.selectedDownloadQuality = quality
+                    runtime.autoFallbackEnabled = allowFallback
+                    enqueue(
+                        candidate,
+                        quality: quality,
+                        preferredExtensionID: preferredExtID,
+                        allowFallback: allowFallback
+                    )
                 }
+                .presentationDetents([.medium, .large])
             }
-            .fileImporter(
-                isPresented: $showFileImporter,
-                allowedContentTypes: importContentTypes,
-                allowsMultipleSelection: false
-            ) { result in
-                switch result {
-                case .success(let urls):
-                    guard let url = urls.first else { return }
-                    Task {
-                        await store.importLocalArchive(from: url)
-                    }
-                case .failure(let error):
-                    localAlertMessage = error.localizedDescription
-                }
+            .sheet(item: $activeFailureInfo) { info in
+                DownloadFailureDetailSheet(info: info)
+                    .presentationDetents([.medium])
             }
-            .sheet(isPresented: $showRegistrySettings) {
-                registrySettingsSheet
+            .sheet(isPresented: $showDebugLog) {
+                ExtensionDebugLogSheet(runtime: runtime)
             }
-            .sheet(item: $editingSettingsExtension) { ext in
-                extensionSettingsSheet(for: ext)
+            .sheet(item: $settingsExtension) { ext in
+                ExtensionSettingsSheet(ext: ext, runtime: runtime)
+                    .presentationDetents([.medium, .large])
             }
-            .sheet(item: $pendingDuplicate, onDismiss: {
-                duplicateTimerTask?.cancel()
-                duplicateTimerTask = nil
-            }) { context in
-                duplicateDecisionSheet(for: context)
-            }
-            .sheet(item: $qualityPromptCandidate) { candidate in
-                qualitySelectionSheet(for: candidate)
-            }
-            .sheet(item: $inspectedErrorInfo) { info in
-                errorInspectorSheet(for: info)
-            }
-            .alert(
-                "Загрузки",
-                isPresented: Binding(
-                    get: { localAlertMessage != nil },
-                    set: { if !$0 { localAlertMessage = nil } }
-                )
-            ) {
+            .alert("Проверка безопасности", isPresented: $showVerificationAlert) {
                 Button("ОК", role: .cancel) {}
             } message: {
-                Text(localAlertMessage ?? "")
-            }
-            .onChange(of: runtime.previewError) { _, errorText in
-                if let errorText, !errorText.isEmpty {
-                    localAlertMessage = errorText
-                }
+                Text(verificationError ?? "Не удалось пройти проверку.")
             }
             .onDisappear {
-                runtime.clearPreviewCache()
-            }
-            .task {
-                if store.registryExtensions.isEmpty && !store.isLoadingRegistry {
-                    await store.fetchRegistry()
-                }
+                runtime.stopPreview()
             }
         }
     }
 
-    // MARK: - Quality Selection & Error Inspector Sheets
+    // MARK: - Search Tab
 
-    private func qualitySelectionSheet(for candidate: RemoteTrackCandidate) -> some View {
-        let errorInfo = runtime.failureInfo(for: candidate.id)
-
-        return NavigationStack {
-            List {
-                Section {
-                    Toggle("Автоперебор качества", isOn: $runtime.autoFallbackEnabled)
-
-                    if let errorInfo {
-                        Button {
-                            runtime.clearDownloadError(for: candidate.id)
-                            qualityPromptCandidate = nil
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                                inspectedErrorInfo = errorInfo
-                            }
-                        } label: {
-                            HStack(spacing: 10) {
-                                Image(systemName: "exclamationmark.circle.fill")
-                                    .foregroundStyle(.red)
-                                Text("Посмотреть ошибку")
-                                    .foregroundStyle(.red)
-                                    .fontWeight(.medium)
-                                Spacer()
-                                Image(systemName: "chevron.right")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                    }
-                } footer: {
-                    Text("Если выбранное качество недоступно или произойдёт сбой, приложение автоматически переберёт доступные варианты ниже по списку.")
-                }
-
-                Section("Выберите качество") {
-                    ForEach(DownloadQualityOption.allCases) { option in
-                        Button {
-                            runtime.selectedDownloadQuality = option
-                            let fallback = runtime.autoFallbackEnabled
-                            qualityPromptCandidate = nil
-                            enqueueSingle(
-                                candidate,
-                                replaceExistingURL: nil,
-                                quality: option,
-                                allowFallback: fallback
-                            )
-                        } label: {
-                            HStack {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(option.shortTitle)
-                                        .font(.body.weight(.medium))
-                                        .foregroundStyle(.primary)
-                                    Text(option.title)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                                if runtime.selectedDownloadQuality == option {
-                                    Image(systemName: "checkmark")
-                                        .font(.body.weight(.semibold))
-                                        .foregroundStyle(Color.accentColor)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            .listStyle(.insetGrouped)
-            .navigationTitle(candidate.title)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Отмена") {
-                        qualityPromptCandidate = nil
-                    }
-                }
-            }
-        }
-        .presentationDetents([.medium])
-        .presentationDragIndicator(.visible)
-    }
-
-    private func errorInspectorSheet(for info: DownloadFailureInfo) -> some View {
-        NavigationStack {
-            List {
-                Section("Сторона ошибки") {
-                    HStack(spacing: 10) {
-                        Image(systemName: errorSideIcon(info.side))
-                            .foregroundStyle(.red)
-                        Text(info.side.rawValue)
-                            .font(.body.weight(.semibold))
-                    }
-                }
-
-                Section("Причина") {
-                    Text(info.reason)
-                        .font(.body)
-                }
-
-                Section("Параметры попытки") {
-                    LabeledContent("Качество", value: info.qualityRequested.shortTitle)
-                    LabeledContent("Автоперебор", value: info.autoFallbackUsed ? "Включён" : "Выключен")
-                }
-
-                if !info.technicalDetails.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    Section("Технические детали") {
-                        Text(info.technicalDetails)
-                            .font(.system(.caption, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                            .textSelection(.enabled)
-                    }
-                }
-            }
-            .listStyle(.insetGrouped)
-            .navigationTitle("Ошибка загрузки")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Готово") {
-                        inspectedErrorInfo = nil
-                    }
-                }
-            }
-        }
-        .presentationDetents([.medium, .large])
-        .presentationDragIndicator(.visible)
-    }
-
-    private func errorSideIcon(_ side: DownloadFailureInfo.SourceSide) -> String {
-        switch side {
-        case .userDevice: return "wifi.exclamationmark"
-        case .serverProvider: return "server.rack"
-        case .qualityOrAccess: return "lock.slash"
-        case .appProcessing: return "waveform.badge.exclamationmark"
-        }
-    }
-
-    private func duplicateDecisionSheet(for context: DuplicatePromptContext) -> some View {
-        NavigationStack {
-            VStack(spacing: 16) {
-                Image(systemName: "checkmark.circle.fill")
-                    .font(.system(size: 40))
-                    .foregroundStyle(.green)
-
-                Text("Трек уже в библиотеке")
-                    .font(.headline)
-
-                Text("«\(context.candidate.title)» — \(context.candidate.artist)")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 16)
-
-                Text("Автоматически оставить оба через \(duplicateCountdown) сек.")
-                    .font(.footnote.monospacedDigit())
-                    .foregroundStyle(.secondary)
-
-                HStack(spacing: 12) {
-                    Button {
-                        duplicateTimerTask?.cancel()
-                        pendingDuplicate = nil
-                        enqueueSingle(context.candidate, replaceExistingURL: context.existingURL)
-                    } label: {
-                        Text("Заменить")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.bordered)
-                    .tint(.orange)
-
-                    Button {
-                        duplicateTimerTask?.cancel()
-                        pendingDuplicate = nil
-                        enqueueSingle(context.candidate, replaceExistingURL: nil)
-                    } label: {
-                        Text("Оставить оба")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.borderedProminent)
-                }
-                .padding(.horizontal, 16)
-                .padding(.top, 4)
-            }
-            .padding(.vertical, 20)
-            .navigationTitle("Повторная загрузка")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Отмена") {
-                        duplicateTimerTask?.cancel()
-                        pendingDuplicate = nil
-                    }
-                }
-            }
-        }
-        .presentationDetents([.height(270)])
-        .presentationDragIndicator(.visible)
-        .onAppear {
-            startDuplicateCountdown(for: context)
-        }
-    }
-
-    private func startDuplicateCountdown(for context: DuplicatePromptContext) {
-        duplicateTimerTask?.cancel()
-        duplicateCountdown = 10
-        duplicateTimerTask = Task {
-            for remaining in stride(from: 9, through: 0, by: -1) {
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
-                if Task.isCancelled { return }
-                await MainActor.run {
-                    duplicateCountdown = remaining
-                }
-            }
-            if Task.isCancelled { return }
-            await MainActor.run {
-                if pendingDuplicate?.id == context.id {
-                    pendingDuplicate = nil
-                    enqueueSingle(context.candidate, replaceExistingURL: nil)
-                }
-            }
-        }
-    }
-
-    private func verificationBanner(for extensionID: String) -> some View {
-        HStack(spacing: 10) {
-            Image(systemName: "checkmark.shield")
-                .foregroundStyle(.orange)
-                .font(.body.weight(.semibold))
-
-            Text("Требуется проверка для \(extensionID)")
-                .font(.footnote.weight(.medium))
-                .lineLimit(1)
-
-            Spacer(minLength: 4)
-
-            if isVerifying {
-                ProgressView()
-                    .controlSize(.small)
-            } else {
-                Button("Пройти") {
-                    verifySession(for: extensionID)
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .tint(.orange)
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
-        .padding(.horizontal, 16)
-        .padding(.bottom, 8)
-    }
-
-    private var activeStatusBanner: String? {
-        if uiState.selectedTab == .search {
-            return runtime.lastStatus ?? store.statusMessage
-        }
-        return store.statusMessage ?? runtime.lastStatus
-    }
-
-    private var sortBar: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                ForEach(SearchSortMode.allCases) { mode in
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            uiState.selectedSort = mode
-                        }
-                    } label: {
-                        Text(mode.rawValue)
-                            .font(.caption.weight(uiState.selectedSort == mode ? .semibold : .regular))
-                            .foregroundStyle(uiState.selectedSort == mode ? Color.black : Color.primary)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .background(
-                                Capsule()
-                                    .fill(uiState.selectedSort == mode ? Color.white : Color.secondary.opacity(0.18))
-                            )
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(.horizontal, 16)
-            .padding(.bottom, 8)
-        }
-    }
-
-    private var searchSection: some View {
+    private var searchTabView: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                TextField("Исполнитель или название трека", text: $uiState.searchQuery)
-                    .textFieldStyle(.roundedBorder)
-                    .submitLabel(.search)
-                    .onSubmit {
-                        runSearch()
+            HStack(spacing: 8) {
+                HStack {
+                    Image(systemName: "magnifyingglass")
+                        .foregroundStyle(.secondary)
+                    TextField("Трек, исполнитель или альбом", text: $searchQuery)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .submitLabel(.search)
+                        .onSubmit {
+                            Task { await performSearch() }
+                        }
+                    if !searchQuery.isEmpty {
+                        Button {
+                            searchQuery = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(.secondary)
+                        }
                     }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(Color(.secondarySystemBackground))
+                .clipShape(RoundedRectangle(cornerRadius: 10))
 
                 Button {
-                    runSearch()
+                    Task { await performSearch() }
                 } label: {
                     if runtime.isSearching {
                         ProgressView()
                             .frame(width: 22, height: 22)
                     } else {
-                        Image(systemName: "magnifyingglass")
-                            .font(.system(size: 16, weight: .semibold))
+                        Text("Найти")
+                            .fontWeight(.medium)
                     }
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(runtime.isSearching || uiState.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.enabledDownloadExtensions.isEmpty)
+                .disabled(searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || runtime.isSearching || store.enabledDownloadExtensions.isEmpty)
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
+            .padding()
 
-            if !uiState.searchResults.isEmpty {
-                sortBar
+            qualityBar
+
+            if let lastStatus = runtime.lastStatus, !runtime.isSearching {
+                Text(lastStatus)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal)
+                    .padding(.bottom, 6)
             }
 
             if store.enabledDownloadExtensions.isEmpty {
                 ContentUnavailableView(
                     "Нет активных плагинов",
                     systemImage: "puzzlepiece.extension",
-                    description: Text("Установите и включите плагин загрузки во вкладке «Реестр» или импортируйте локальный файл .sflx.")
+                    description: Text("Установите или включите хотя бы один плагин загрузки во вкладке «Установленные» или «Реестр».")
                 )
-            } else if uiState.searchResults.isEmpty && !runtime.isSearching {
+            } else if searchResults.isEmpty && !runtime.isSearching {
                 ContentUnavailableView(
-                    "Поиск треков",
-                    systemImage: "arrow.down.circle",
-                    description: Text("Активно плагинов загрузки: \(store.enabledDownloadExtensions.count).")
+                    "Введите запрос",
+                    systemImage: "magnifyingglass",
+                    description: Text("Результаты от разных плагинов автоматически объединяются в одну строку с выбором источника.")
                 )
-            } else if uiState.selectedSort == .albums {
-                List {
-                    ForEach(albumGroups) { group in
-                        Section {
-                            ForEach(group.tracks) { candidate in
-                                candidateRow(candidate)
-                            }
-                        } header: {
-                            HStack(spacing: 8) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(group.title)
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(.primary)
-                                        .textCase(nil)
-                                    Text(group.year != nil ? "\(group.artist) • \(group.year!) • \(group.tracks.count) трек." : "\(group.artist) • \(group.tracks.count) трек.")
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                        .textCase(nil)
-                                }
-                                Spacer()
-                                Button {
-                                    enqueueAlbum(group.tracks)
-                                } label: {
-                                    Label("Скачать альбом", systemImage: "arrow.down.circle.fill")
-                                        .font(.caption.weight(.semibold))
-                                        .textCase(nil)
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                            }
-                        }
-                    }
-                }
-                .listStyle(.insetGrouped)
             } else {
-                List(sortedSongs) { candidate in
-                    candidateRow(candidate)
+                List {
+                    ForEach(searchResults) { candidate in
+                        SearchCandidateRow(
+                            candidate: candidate,
+                            store: store,
+                            runtime: runtime,
+                            onPreview: {
+                                runtime.togglePreview(for: candidate, store: store)
+                            },
+                            onQuickDownload: {
+                                enqueue(
+                                    candidate,
+                                    quality: runtime.selectedDownloadQuality,
+                                    preferredExtensionID: nil,
+                                    allowFallback: runtime.autoFallbackEnabled
+                                )
+                            },
+                            onOpenOptions: {
+                                candidateForOptions = candidate
+                            },
+                            onCancel: {
+                                runtime.cancelDownload(for: candidate.id)
+                            },
+                            onShowError: { info in
+                                activeFailureInfo = info
+                            }
+                        )
+                    }
                 }
                 .listStyle(.plain)
             }
         }
     }
 
-    private func candidateRow(_ candidate: RemoteTrackCandidate) -> some View {
-        let isDownloading = runtime.downloadingCandidateIDs.contains(candidate.id)
-        let isActiveDownload = runtime.activeDownloadCandidateID == candidate.id
-        let isQueued = runtime.isQueued(candidateID: candidate.id)
-        let hasFailure = runtime.failureInfo(for: candidate.id) != nil
-        let hasLyrics = runtime.hasLyrics(for: candidate.id)
-        let isThisPreview = runtime.previewCandidateID == candidate.id
-        let isThisPreviewLoading = isThisPreview && runtime.isPreviewLoading
-        let isThisPreviewPlaying = isThisPreview && runtime.isPreviewPlaying
-        let existingURL = findExistingLibraryURL(for: candidate)
-
-        return HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(candidate.title)
-                    .font(.body.weight(.medium))
-                    .lineLimit(1)
-
-                Text(subtitle(for: candidate))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-
-                HStack(spacing: 6) {
-                    Text(candidate.qualityBadge)
-                        .font(.caption2.weight(.semibold))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Color.secondary.opacity(0.18), in: Capsule())
-
-                    if hasLyrics {
-                        Text("Т")
-                            .font(.caption2.weight(.semibold))
-                            .frame(width: 17, height: 17)
-                            .background(Color.secondary.opacity(0.18), in: Circle())
-                            .accessibilityLabel("Есть текст песни")
-                    }
-
-                    Text(candidate.extensionID)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-
-                    if candidate.duration > 0 {
-                        Text(formatDuration(candidate.duration))
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-            }
-
-            Spacer(minLength: 8)
-
-            if let previewURL = candidate.previewURL, !previewURL.isEmpty {
-                Button {
-                    runtime.togglePreview(for: candidate, store: store)
-                } label: {
-                    ZStack {
-                        if isThisPreviewLoading {
-                            ProgressView()
-                                .controlSize(.small)
-                        } else {
-                            Image(systemName: isThisPreviewPlaying ? "pause.circle.fill" : "play.circle")
-                                .font(.system(size: 25))
-                                .foregroundStyle(isThisPreviewPlaying ? Color.pink : Color.secondary)
+    private var qualityBar: some View {
+        HStack(spacing: 12) {
+            Menu {
+                ForEach(DownloadQualityOption.allCases) { option in
+                    Button {
+                        runtime.selectedDownloadQuality = option
+                    } label: {
+                        HStack {
+                            Text(option.title)
+                            if runtime.selectedDownloadQuality == option {
+                                Image(systemName: "checkmark")
+                            }
                         }
                     }
-                    .frame(width: 28, height: 28)
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(isThisPreviewPlaying ? "Остановить превью \(candidate.title)" : "Предпрослушать \(candidate.title)")
+            } label: {
+                Label(runtime.selectedDownloadQuality.shortTitle, systemImage: "waveform")
+                    .font(.caption.weight(.medium))
             }
+            .buttonStyle(.bordered)
 
-            if isActiveDownload, let progress = runtime.activeDownloadProgress {
-                CancelHoldDownloadButton(size: 34, onCancel: {
-                    runtime.cancelDownload(for: candidate.id)
-                }) {
-                    DownloadProgressRing(progress: progress, size: 34, lineWidth: 2.8, showPercentText: true)
-                }
-                .accessibilityLabel("Загрузка \(candidate.title). Удерживайте 3 секунды для отмены")
-            } else if isDownloading || isQueued {
-                CancelHoldDownloadButton(size: 30, onCancel: {
-                    runtime.cancelDownload(for: candidate.id)
-                }) {
-                    Image(systemName: "clock.circle")
-                        .font(.system(size: 24))
-                        .foregroundStyle(.secondary)
-                }
-                .accessibilityLabel("В очереди \(candidate.title). Удерживайте 3 секунды для отмены")
-            } else if hasFailure {
-                Button {
-                    qualityPromptCandidate = candidate
-                } label: {
-                    Image(systemName: "exclamationmark.circle.fill")
-                        .font(.system(size: 26))
-                        .foregroundStyle(.red)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Ошибка загрузки \(candidate.title). Нажмите для выбора качества или просмотра ошибки")
-            } else if let existingURL {
-                Button {
-                    pendingDuplicate = DuplicatePromptContext(candidate: candidate, existingURL: existingURL)
-                } label: {
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(.system(size: 26))
-                        .foregroundStyle(.green)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Уже в библиотеке, скачать повторно \(candidate.title)")
-            } else {
-                Button {
-                    qualityPromptCandidate = candidate
-                } label: {
-                    Image(systemName: "arrow.down.circle.fill")
-                        .font(.system(size: 26))
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Выбрать качество и скачать \(candidate.title)")
+            Toggle("Автоперебор", isOn: $runtime.autoFallbackEnabled)
+                .font(.caption)
+                .toggleStyle(.switch)
+
+            if runtime.queuedDownloadCount > 0 {
+                Text("Очередь: \(runtime.queuedDownloadCount)")
+                    .font(.caption2.monospacedDigit())
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Color.accentColor.opacity(0.15))
+                    .clipShape(Capsule())
             }
         }
-        .padding(.vertical, 2)
+        .padding(.horizontal)
+        .padding(.bottom, 8)
     }
 
-    private var installedSection: some View {
-        Group {
+    // MARK: - Installed Tab
+
+    private var installedTabView: some View {
+        List {
             if store.installedExtensions.isEmpty {
                 ContentUnavailableView(
                     "Плагины не установлены",
-                    systemImage: "shippingbox",
-                    description: Text("Откройте «Реестр» или нажмите иконку файла в правом верхнем углу для импорта .sflx.")
+                    systemImage: "square.stack.3d.up.slash",
+                    description: Text("Перейдите во вкладку «Реестр» для установки расширений.")
                 )
             } else {
-                List {
-                    ForEach(store.installedExtensions) { ext in
-                        let hasEndpoint = !runtime.customEndpoint(for: ext.id).isEmpty
-                        HStack(alignment: .center, spacing: 12) {
-                            VStack(alignment: .leading, spacing: 3) {
-                                HStack(spacing: 6) {
-                                    Text(ext.displayName)
-                                        .font(.body.weight(.medium))
-                                    Text("v\(ext.version)")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-
-                                Text(ext.description)
+                ForEach(store.installedExtensions) { ext in
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(alignment: .top) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(ext.displayName)
+                                    .font(.headline)
+                                Text("v\(ext.version) • \(ext.id)")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
-                                    .lineLimit(2)
-
-                                HStack(spacing: 8) {
-                                    Text(ext.category)
-                                        .font(.caption2.weight(.semibold))
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 2)
-                                        .background(Color.secondary.opacity(0.18), in: Capsule())
-
-                                    if hasEndpoint {
-                                        Text("customEndpoint")
-                                            .font(.caption2.weight(.semibold))
-                                            .foregroundStyle(.green)
-                                    }
-
-                                    if ext.entryFileName == nil {
-                                        Text("JS-файл не найден")
-                                            .font(.caption2)
-                                            .foregroundStyle(.orange)
-                                    }
+                            }
+                            Spacer()
+                            Toggle("", isOn: Binding(
+                                get: { ext.isEnabled },
+                                set: { newValue in
+                                    store.setEnabled(newValue, for: ext.id)
                                 }
-                            }
-
-                            Spacer(minLength: 8)
-
-                            Button {
-                                draftEndpoint = runtime.customEndpoint(for: ext.id)
-                                draftApiKey = runtime.customEndpointApiKey(for: ext.id)
-                                editingSettingsExtension = ext
-                            } label: {
-                                Image(systemName: hasEndpoint ? "gearshape.fill" : "gearshape")
-                                    .foregroundStyle(hasEndpoint ? Color.accentColor : Color.secondary)
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("Настройки \(ext.displayName)")
-
-                            Toggle(
-                                "",
-                                isOn: Binding(
-                                    get: { ext.isEnabled },
-                                    set: { store.setEnabled($0, for: ext) }
-                                )
-                            )
+                            ))
                             .labelsHidden()
                         }
-                        .padding(.vertical, 2)
-                        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                            Button(role: .destructive) {
-                                store.deleteExtension(ext)
+
+                        if !ext.description.isEmpty {
+                            Text(ext.description)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+
+                        HStack(spacing: 12) {
+                            Button {
+                                settingsExtension = ext
                             } label: {
-                                Label("Удалить", systemImage: "trash")
+                                Label("Настройки", systemImage: "gearshape")
+                                    .font(.caption)
                             }
-                        }
-                    }
-                }
-                .listStyle(.plain)
-            }
-        }
-    }
+                            .buttonStyle(.bordered)
 
-    private func extensionSettingsSheet(for ext: InstalledExtension) -> some View {
-        NavigationStack {
-            Form {
-                Section {
-                    TextField("http://192.168.1.10:8000", text: $draftEndpoint)
-                        .keyboardType(.URL)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                } header: {
-                    Text("Custom endpoint (URL)")
-                } footer: {
-                    Text("Базовый URL своего совместимого сервера (например, qobuz-rest-api). Используется до основного API и обходит api.zarz.moe.")
-                }
-
-                Section {
-                    SecureField("Необязательно", text: $draftApiKey)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                } header: {
-                    Text("Custom endpoint API key")
-                } footer: {
-                    Text("Если задан, отправляется в заголовке X-API-Key.")
-                }
-
-                if runtime.signedSessionConfig(for: ext.id) != nil {
-                    Section("Сессия") {
-                        Button("Пройти проверку") {
-                            editingSettingsExtension = nil
-                            verifySession(for: ext.id)
-                        }
-                        .disabled(isVerifying)
-
-                        Button(role: .destructive) {
-                            Task {
-                                await runtime.clearSignedSession(for: ext.id)
-                                runtime.lastStatus = "Сессия \(ext.displayName) сброшена."
+                            if runtime.signedSessionConfig(for: ext.id) != nil {
+                                Button {
+                                    Task { await verifyExtension(ext.id) }
+                                } label: {
+                                    Label(
+                                        runtime.pendingVerificationExtensionID == ext.id ? "Подтвердить" : "Проверить сессию",
+                                        systemImage: "checkmark.shield"
+                                    )
+                                    .font(.caption)
+                                }
+                                .buttonStyle(.bordered)
+                                .tint(runtime.pendingVerificationExtensionID == ext.id ? .orange : .accentColor)
                             }
-                        } label: {
-                            Text("Сбросить сессию")
-                        }
-                    }
-                }
 
-                Section {
-                    Button(role: .destructive) {
-                        draftEndpoint = ""
-                        draftApiKey = ""
-                        runtime.setCustomEndpoint("", for: ext.id)
-                        runtime.setCustomEndpointApiKey("", for: ext.id)
-                        editingSettingsExtension = nil
-                    } label: {
-                        Text("Очистить настройки")
+                            Spacer()
+
+                            Button(role: .destructive) {
+                                store.removeExtension(id: ext.id)
+                            } label: {
+                                Image(systemName: "trash")
+                                    .font(.caption)
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                        .padding(.top, 2)
                     }
-                }
-            }
-            .navigationTitle(ext.displayName)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button("Отмена") {
-                        editingSettingsExtension = nil
-                    }
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Сохранить") {
-                        runtime.setCustomEndpoint(draftEndpoint, for: ext.id)
-                        runtime.setCustomEndpointApiKey(draftApiKey, for: ext.id)
-                        editingSettingsExtension = nil
-                    }
-                    .fontWeight(.semibold)
+                    .padding(.vertical, 4)
                 }
             }
         }
-        .presentationDetents([.medium, .large])
-        .presentationDragIndicator(.visible)
+        .listStyle(.insetGrouped)
     }
 
-    private var registrySection: some View {
-        VStack(spacing: 0) {
-            HStack {
-                if let updated = store.registryUpdatedAt {
-                    Text("Обновлено: \(updated.prefix(10))")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-                Button {
-                    Task {
-                        await store.fetchRegistry()
-                    }
-                } label: {
-                    if store.isLoadingRegistry {
-                        ProgressView()
-                    } else {
-                        Label("Обновить", systemImage: "arrow.clockwise")
-                            .font(.caption.weight(.medium))
-                    }
-                }
-                .disabled(store.isLoadingRegistry)
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 8)
+    // MARK: - Registry Tab
 
-            if store.registryExtensions.isEmpty && !store.isLoadingRegistry {
+    private var registryTabView: some View {
+        List {
+            if store.isLoadingRegistry {
+                HStack {
+                    Spacer()
+                    ProgressView("Загрузка реестра...")
+                    Spacer()
+                }
+                .padding()
+            } else if store.registryExtensions.isEmpty {
                 ContentUnavailableView(
                     "Реестр пуст",
-                    systemImage: "tray",
-                    description: Text("Нажмите «Обновить», чтобы загрузить список плагинов из registry.json.")
+                    systemImage: "externaldrive.badge.wifi",
+                    description: Text("Нажмите «Обновить» для загрузки списка доступных плагинов.")
                 )
             } else {
-                List {
-                    if !supportedRegistryExtensions.isEmpty {
-                        Section("Доступные для iOS") {
-                            ForEach(supportedRegistryExtensions) { item in
-                                registryRow(item)
+                ForEach(store.registryExtensions) { reg in
+                    let installed = store.installedExtension(id: reg.id)
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(reg.displayName)
+                                    .font(.headline)
+                                Text("v\(reg.version) • \(reg.category)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            if let installed {
+                                if installed.version != reg.version {
+                                    Button("Обновить") {
+                                        Task { await store.installFromRegistry(reg) }
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.small)
+                                } else {
+                                    Text("Установлен")
+                                        .font(.caption)
+                                        .foregroundStyle(.green)
+                                }
+                            } else if reg.isSupportedOniOS {
+                                Button("Установить") {
+                                    Task { await store.installFromRegistry(reg) }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            } else {
+                                Text("Не поддерживается")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
                             }
                         }
-                    }
 
-                    if !unsupportedRegistryExtensions.isEmpty {
-                        Section("Не поддерживаются на iOS (Python)") {
-                            ForEach(unsupportedRegistryExtensions) { item in
-                                registryRow(item)
-                            }
+                        if !reg.description.isEmpty {
+                            Text(reg.description)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                         }
                     }
+                    .padding(.vertical, 4)
                 }
-                .listStyle(.insetGrouped)
+            }
+        }
+        .listStyle(.insetGrouped)
+        .refreshable {
+            await store.refreshRegistry()
+        }
+        .task {
+            if store.registryExtensions.isEmpty {
+                await store.refreshRegistry()
             }
         }
     }
 
-    @ViewBuilder
-    private func registryRow(_ item: RegistryExtension) -> some View {
-        let installed = store.isInstalled(item.id)
-        let isInstalling = store.installingIDs.contains(item.id)
+    // MARK: - Banners
 
-        HStack(alignment: .center, spacing: 12) {
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    Text(item.displayName)
-                        .font(.body.weight(.medium))
-                    Text("v\(item.version)")
-                        .font(.caption)
+    private func activeOperationBanner(status: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.small)
+                Text(status)
+                    .font(.caption)
+                    .lineLimit(1)
+                Spacer()
+                if let progress = runtime.activeDownloadProgress {
+                    Text("\(Int((progress * 100).rounded()))%")
+                        .font(.caption2.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
+            }
+            if let progress = runtime.activeDownloadProgress {
+                ProgressView(value: progress, total: 1.0)
+                    .progressViewStyle(.linear)
+            }
+        }
+        .padding(.horizontal)
+        .padding(.vertical, 8)
+        .background(Color(.secondarySystemBackground))
+    }
 
-                Text(item.description)
+    private func errorBanner(message: String, onDismiss: @escaping () -> Void) -> some View {
+        HStack {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(.orange)
+            Text(message)
+                .font(.caption)
+                .lineLimit(2)
+            Spacer()
+            Button(action: onDismiss) {
+                Image(systemName: "xmark")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-
-                HStack(spacing: 6) {
-                    Text(item.category)
-                        .font(.caption2.weight(.semibold))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Color.secondary.opacity(0.18), in: Capsule())
-
-                    if item.isPythonRuntime {
-                        Text("python")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.orange)
-                    }
-                }
-            }
-
-            Spacer(minLength: 8)
-
-            if !item.isSupportedOniOS {
-                Image(systemName: "slash.circle")
-                    .foregroundStyle(.secondary)
-            } else if isInstalling {
-                ProgressView()
-            } else if installed {
-                Button("Обновить") {
-                    Task {
-                        await store.installFromRegistry(item)
-                    }
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-            } else {
-                Button("Скачать") {
-                    Task {
-                        await store.installFromRegistry(item)
-                    }
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
             }
         }
-        .padding(.vertical, 2)
+        .padding(.horizontal)
+        .padding(.vertical, 6)
+        .background(Color.orange.opacity(0.12))
     }
 
-    private var registrySettingsSheet: some View {
-        NavigationStack {
-            Form {
-                Section("URL реестра (registry.json)") {
-                    TextField("https://.../registry.json", text: $store.registryURLString)
-                        .keyboardType(.URL)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
+    // MARK: - Actions
 
-                    Button("Сбросить на Mornye по умолчанию") {
-                        store.registryURLString = ExtensionStore.defaultRegistryURLString
-                    }
-                }
-
-                Section {
-                    Button("Импортировать локальный .sflx") {
-                        showRegistrySettings = false
-                        showFileImporter = true
-                    }
-                    Button("Обновить реестр") {
-                        showRegistrySettings = false
-                        Task {
-                            await store.fetchRegistry()
-                        }
-                    }
-                }
-
-                Section("Подробный лог (запросы, ответы, JS)") {
-                    HStack {
-                        Text("Записей в памяти")
-                        Spacer()
-                        Text("\(runtime.debugLogEntries.count)")
-                            .foregroundStyle(.secondary)
-                    }
-
-                    Button {
-                        do {
-                            let savedURL = try runtime.saveDebugLogToFile()
-                            localAlertMessage = "Лог сохранён: Documents/Logs/\(savedURL.lastPathComponent)"
-                        } catch {
-                            localAlertMessage = "Не удалось сохранить лог: \(error.localizedDescription)"
-                        }
-                    } label: {
-                        Label("Сохранить лог в файл", systemImage: "square.and.arrow.down")
-                    }
-
-                    if let savedURL = runtime.lastSavedLogURL {
-                        ShareLink(item: savedURL) {
-                            Label("Поделиться: \(savedURL.lastPathComponent)", systemImage: "square.and.arrow.up")
-                        }
-                    }
-
-                    Button {
-                        UIPasteboard.general.string = runtime.debugLogText()
-                        localAlertMessage = "Лог скопирован в буфер обмена."
-                    } label: {
-                        Label("Копировать лог", systemImage: "doc.on.doc")
-                    }
-                    .disabled(runtime.debugLogEntries.isEmpty)
-
-                    Button(role: .destructive) {
-                        runtime.clearDebugLog()
-                    } label: {
-                        Label("Очистить лог", systemImage: "trash")
-                    }
-                    .disabled(runtime.debugLogEntries.isEmpty)
-
-                    if runtime.debugLogEntries.isEmpty {
-                        Text("Журнал пока пуст. Выполните поиск или загрузку трека.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    } else {
-                        ScrollView([.vertical, .horizontal]) {
-                            Text(runtime.debugLogText())
-                                .font(.system(size: 11, design: .monospaced))
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(8)
-                        }
-                        .frame(minHeight: 180, maxHeight: 320)
-                        .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
-                    }
-                }
-            }
-            .navigationTitle("Настройки реестра")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Готово") {
-                        showRegistrySettings = false
-                    }
-                }
-            }
-        }
-        .presentationDetents([.medium, .large])
-        .presentationDragIndicator(.visible)
-    }
-
-    private func runSearch() {
-        let query = uiState.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+    private func performSearch() async {
+        let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return }
-
-        Task {
-            uiState.searchResults = await runtime.search(
-                query: query,
-                using: store.enabledDownloadExtensions,
-                store: store
-            )
-        }
+        runtime.stopPreview()
+        searchResults = await runtime.search(
+            query: query,
+            using: store.enabledDownloadExtensions,
+            store: store
+        )
     }
 
-    private func enqueueSingle(
+    private func enqueue(
         _ candidate: RemoteTrackCandidate,
-        replaceExistingURL: URL?,
-        quality: DownloadQualityOption? = nil,
-        allowFallback: Bool? = nil,
-        allowAutoVerify: Bool = true
+        quality: DownloadQualityOption,
+        preferredExtensionID: String?,
+        allowFallback: Bool
     ) {
         runtime.enqueueDownloads(
             [candidate],
             to: tracksDirectory,
             store: store,
             quality: quality,
-            allowFallback: allowFallback,
-            replaceExistingURL: replaceExistingURL
+            preferredExtensionID: preferredExtensionID,
+            allowFallback: allowFallback
         ) { result in
-            switch result {
-            case .success(let savedURL):
-                Task {
-                    await onTrackDownloaded(savedURL)
-                }
-            case .failure(SignedSessionError.verificationRequired):
-                if allowAutoVerify {
-                    verifySession(for: candidate.extensionID) {
-                        enqueueSingle(
-                            candidate,
-                            replaceExistingURL: replaceExistingURL,
-                            quality: quality,
-                            allowFallback: allowFallback,
-                            allowAutoVerify: false
-                        )
-                    }
-                } else {
-                    runtime.lastStatus = "Требуется повторная проверка для \(candidate.extensionID)."
-                }
-            case .failure(is CancellationError):
-                break
-            case .failure:
-                // Error is stored in runtime.failedDownloadErrors[candidate.id] and shown via red "!" icon
-                break
+            if case .success(let savedURL) = result {
+                onTrackDownloaded?(savedURL)
             }
         }
     }
 
-    private func enqueueAlbum(_ candidates: [RemoteTrackCandidate]) {
-        guard !candidates.isEmpty else { return }
-        runtime.enqueueDownloads(
-            candidates,
-            to: tracksDirectory,
-            store: store,
-            quality: runtime.selectedDownloadQuality,
-            allowFallback: runtime.autoFallbackEnabled
-        ) { result in
-            switch result {
-            case .success(let savedURL):
-                Task {
-                    await onTrackDownloaded(savedURL)
-                }
-            case .failure(is CancellationError):
-                break
-            case .failure:
-                // Failed item gets red "!" badge; queue moves on to the next item automatically
-                break
-            }
+    private func verifyExtension(_ extensionID: String) async {
+        do {
+            try await runtime.startVerification(for: extensionID)
+        } catch {
+            verificationError = error.localizedDescription
+            showVerificationAlert = true
         }
-    }
-
-    private func verifySession(for extensionID: String, onSuccess: (() -> Void)? = nil) {
-        guard !isVerifying else { return }
-        isVerifying = true
-        Task {
-            defer { isVerifying = false }
-            do {
-                try await runtime.startVerification(for: extensionID)
-                runtime.lastStatus = "Проверка для \(extensionID) пройдена."
-                onSuccess?()
-            } catch {
-                let nsError = error as NSError
-                let isUserCancel = nsError.domain == "com.apple.AuthenticationServices.WebAuthenticationSession" && nsError.code == 1
-                if isUserCancel {
-                    runtime.lastStatus = "Проверка отменена."
-                } else {
-                    localAlertMessage = error.localizedDescription
-                }
-            }
-        }
-    }
-
-    private func findExistingLibraryURL(for candidate: RemoteTrackCandidate) -> URL? {
-        let targetTitle = normalize(candidate.title)
-        let targetArtist = normalize(candidate.artist)
-        let expectedFileName = normalize("\(candidate.artist) - \(candidate.title)")
-
-        if let match = library.tracks.first(where: { track in
-            let titleMatch = normalize(track.title) == targetTitle
-            let artistMatch = normalize(track.artist) == targetArtist
-            let fileMatch = normalize((track.fileName as NSString).deletingPathExtension) == expectedFileName
-            return (titleMatch && artistMatch) || fileMatch
-        }) {
-            return library.fileURL(for: match)
-        }
-        return nil
-    }
-
-    private func normalize(_ value: String) -> String {
-        value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    }
-
-    private func releaseYear(for candidate: RemoteTrackCandidate) -> Int? {
-        if let date = candidate.releaseDate, let year = extractedYear(from: date) {
-            return year
-        }
-        return extractedYear(from: candidate.album)
-    }
-
-    private func extractedYear(from text: String) -> Int? {
-        guard let regex = try? NSRegularExpression(pattern: "\\b(19|20)\\d{2}\\b"),
-              let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
-              let range = Range(match.range, in: text) else {
-            return nil
-        }
-        return Int(text[range])
-    }
-
-    private func subtitle(for candidate: RemoteTrackCandidate) -> String {
-        if candidate.album.isEmpty {
-            return candidate.artist
-        }
-        return "\(candidate.artist) — \(candidate.album)"
-    }
-
-    private func formatDuration(_ seconds: TimeInterval) -> String {
-        let total = Int(seconds)
-        let mins = total / 60
-        let secs = total % 60
-        return String(format: "%d:%02d", mins, secs)
     }
 }
 
-struct DownloadProgressRing: View {
-    let progress: Double
-    var size: CGFloat = 34
-    var lineWidth: CGFloat = 2.8
-    var showPercentText: Bool = true
-    var tint: Color = .accentColor
+// MARK: - Search Candidate Row
 
-    private var clamped: Double {
-        max(0.0, min(1.0, progress))
-    }
+private struct SearchCandidateRow: View {
+    let candidate: RemoteTrackCandidate
+    @ObservedObject var store: ExtensionStore
+    @ObservedObject var runtime: ExtensionRuntime
 
-    var body: some View {
-        ZStack {
-            Circle()
-                .stroke(Color.secondary.opacity(0.25), lineWidth: lineWidth)
-            Circle()
-                .trim(from: 0, to: clamped)
-                .stroke(tint, style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
-                .rotationEffect(.degrees(-90))
-            if showPercentText {
-                Text("\(Int((clamped * 100).rounded()))%")
-                    .font(.system(size: max(8, size * 0.27), weight: .semibold).monospacedDigit())
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.6)
-            }
-        }
-        .frame(width: size, height: size)
-        .animation(.easeOut(duration: 0.15), value: clamped)
-    }
-}
-
-private struct CancelHoldDownloadButton<Content: View>: View {
-    let size: CGFloat
-    let holdDuration: TimeInterval = 3.0
+    let onPreview: () -> Void
+    let onQuickDownload: () -> Void
+    let onOpenOptions: () -> Void
     let onCancel: () -> Void
-    @ViewBuilder let content: () -> Content
+    let onShowError: (DownloadFailureInfo) -> Void
 
-    @State private var isPressing = false
-    @State private var cancelProgress: CGFloat = 0
-    @State private var holdTask: Task<Void, Never>?
+    private var isActiveDownload: Bool {
+        runtime.isActivelyDownloading(candidateID: candidate.id)
+    }
+
+    private var isQueued: Bool {
+        runtime.isQueued(candidateID: candidate.id)
+    }
+
+    private var isPreviewingThis: Bool {
+        runtime.previewCandidateID == candidate.id
+    }
+
+    private var canPreview: Bool {
+        guard let url = candidate.effectivePreviewURL?.trimmingCharacters(in: .whitespacesAndNewlines) else {
+            return false
+        }
+        return !url.isEmpty
+    }
+
+    private var failureInfo: DownloadFailureInfo? {
+        runtime.failureInfo(for: candidate.id)
+    }
 
     var body: some View {
-        ZStack {
-            content()
+        HStack(spacing: 12) {
+            artworkView
 
-            if isPressing || cancelProgress > 0 {
-                Circle()
-                    .trim(from: 0, to: cancelProgress)
-                    .stroke(Color.red, style: StrokeStyle(lineWidth: 3.0, lineCap: .round))
-                    .rotationEffect(.degrees(-90))
-                    .frame(width: size + 6, height: size + 6)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(candidate.title)
+                    .font(.body.weight(.medium))
+                    .lineLimit(1)
+
+                Text(subtitleText)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 5) {
+                        ForEach(candidate.allSources) { source in
+                            let label = store.installedExtension(id: source.extensionID)?.displayName ?? source.extensionID
+                            Text("\(label) · \(source.qualityBadge)")
+                                .font(.caption2.weight(.medium))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.accentColor.opacity(0.12))
+                                .foregroundStyle(Color.accentColor)
+                                .clipShape(Capsule())
+                        }
+
+                        if runtime.hasLyrics(for: candidate.id) {
+                            Label("Текст", systemImage: "text.quote")
+                                .font(.caption2)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.green.opacity(0.14))
+                                .foregroundStyle(.green)
+                                .clipShape(Capsule())
+                        }
+                    }
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            HStack(spacing: 8) {
+                if canPreview {
+                    Button(action: onPreview) {
+                        if isPreviewingThis && runtime.isPreviewLoading {
+                            ProgressView()
+                                .controlSize(.small)
+                                .frame(width: 22, height: 22)
+                        } else {
+                            Image(systemName: (isPreviewingThis && runtime.isPreviewPlaying) ? "stop.circle.fill" : "play.circle")
+                                .font(.title3)
+                                .foregroundStyle(isPreviewingThis ? Color.accentColor : Color.secondary)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Предпрослушивание")
+                }
+
+                if isActiveDownload || isQueued {
+                    Button(action: onCancel) {
+                        ZStack {
+                            if isActiveDownload, let progress = runtime.activeDownloadProgress {
+                                Circle()
+                                    .trim(from: 0, to: progress)
+                                    .stroke(Color.accentColor, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
+                                    .rotationEffect(.degrees(-90))
+                                    .frame(width: 26, height: 26)
+                            } else {
+                                ProgressView()
+                                    .controlSize(.small)
+                            }
+                            Image(systemName: "stop.fill")
+                                .font(.system(size: 8, weight: .bold))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Отменить загрузку")
+                } else {
+                    if let failureInfo {
+                        Button {
+                            onShowError(failureInfo)
+                        } label: {
+                            Image(systemName: "exclamationmark.circle.fill")
+                                .font(.title3)
+                                .foregroundStyle(.red)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Показать ошибку")
+                    }
+
+                    Button(action: onQuickDownload) {
+                        Image(systemName: "arrow.down.circle.fill")
+                            .font(.title3)
+                            .foregroundStyle(Color.accentColor)
+                    }
+                    .buttonStyle(.plain)
+                    .contextMenu {
+                        Button("Выбрать источник и качество…", systemImage: "slider.horizontal.3") {
+                            onOpenOptions()
+                        }
+                    }
+                    .accessibilityLabel("Скачать")
+
+                    Button(action: onOpenOptions) {
+                        Image(systemName: "ellipsis.circle")
+                            .font(.title3)
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Выбрать источник и качество")
+                }
             }
         }
-        .frame(width: size + 6, height: size + 6)
-        .contentShape(Circle())
-        .onLongPressGesture(minimumDuration: holdDuration, maximumDistance: 30, pressing: { pressing in
-            if pressing {
-                startHold()
+        .padding(.vertical, 4)
+    }
+
+    private var artworkView: some View {
+        Group {
+            if let urlStr = candidate.artworkURL, let url = URL(string: urlStr) {
+                AsyncImage(url: url) { phase in
+                    switch phase {
+                    case .success(let image):
+                        image
+                            .resizable()
+                            .aspectRatio(contentMode: .fill)
+                    default:
+                        placeholderArtwork
+                    }
+                }
             } else {
-                cancelHold()
+                placeholderArtwork
             }
-        }, perform: {
-            triggerCancel()
-        })
-        .onDisappear {
-            holdTask?.cancel()
-            holdTask = nil
+        }
+        .frame(width: 48, height: 48)
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+    }
+
+    private var placeholderArtwork: some View {
+        ZStack {
+            Color(.tertiarySystemFill)
+            Image(systemName: "music.note")
+                .foregroundStyle(.secondary)
         }
     }
 
-    private func startHold() {
-        holdTask?.cancel()
-        isPressing = true
-        cancelProgress = 0
-        withAnimation(.linear(duration: holdDuration)) {
-            cancelProgress = 1.0
+    private var subtitleText: String {
+        var parts = [candidate.artist]
+        if !candidate.album.isEmpty {
+            parts.append(candidate.album)
         }
-        holdTask = Task {
-            try? await Task.sleep(nanoseconds: UInt64(holdDuration * 1_000_000_000))
-            if Task.isCancelled { return }
-            await MainActor.run {
-                if isPressing {
-                    triggerCancel()
+        if candidate.duration > 0 {
+            let total = Int(candidate.duration.rounded())
+            parts.append(String(format: "%d:%02d", total / 60, total % 60))
+        }
+        return parts.joined(separator: " • ")
+    }
+}
+
+// MARK: - Download Source & Quality Sheet
+
+private struct DownloadOptionsSheet: View {
+    let candidate: RemoteTrackCandidate
+    @ObservedObject var store: ExtensionStore
+    let onStart: (DownloadQualityOption, String?, Bool) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var selectedQuality: DownloadQualityOption
+    @State private var selectedExtensionID: String
+    @State private var allowFallback: Bool
+
+    init(
+        candidate: RemoteTrackCandidate,
+        store: ExtensionStore,
+        defaultQuality: DownloadQualityOption,
+        defaultAutoFallback: Bool,
+        onStart: @escaping (DownloadQualityOption, String?, Bool) -> Void
+    ) {
+        self.candidate = candidate
+        self.store = store
+        self.onStart = onStart
+        _selectedQuality = State(initialValue: defaultQuality)
+        _selectedExtensionID = State(initialValue: candidate.allSources.first?.extensionID ?? candidate.extensionID)
+        _allowFallback = State(initialValue: defaultAutoFallback)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Трек") {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(candidate.title)
+                            .font(.headline)
+                        Text(candidate.artist)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                        if !candidate.album.isEmpty {
+                            Text(candidate.album)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+
+                Section("Источник загрузки") {
+                    ForEach(candidate.allSources) { source in
+                        let name = store.installedExtension(id: source.extensionID)?.displayName ?? source.extensionID
+                        Button {
+                            selectedExtensionID = source.extensionID
+                        } label: {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(name)
+                                        .foregroundStyle(.primary)
+                                    HStack(spacing: 6) {
+                                        Text(source.qualityBadge)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                        if source.hasLyrics {
+                                            Text("• есть текст")
+                                                .font(.caption2)
+                                                .foregroundStyle(.green)
+                                        }
+                                        if let p = source.previewURL, !p.isEmpty {
+                                            Text("• превью")
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    }
+                                }
+                                Spacer()
+                                if selectedExtensionID == source.extensionID {
+                                    Image(systemName: "checkmark")
+                                        .foregroundStyle(Color.accentColor)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Section("Качество") {
+                    Picker("Качество", selection: $selectedQuality) {
+                        ForEach(DownloadQualityOption.allCases) { option in
+                            Text(option.title).tag(option)
+                        }
+                    }
+                    .pickerStyle(.inline)
+                    .labelsHidden()
+                }
+
+                Section {
+                    Toggle("Автоперебор других плагинов при сбое", isOn: $allowFallback)
+                } footer: {
+                    Text("Если выбранный плагин не сможет отдать трек, приложение попробует остальные источники из списка выше. Текст песни при необходимости ищется отдельным проходом по всем плагинам.")
+                }
+            }
+            .navigationTitle("Параметры загрузки")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Отмена") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Скачать") {
+                        onStart(selectedQuality, selectedExtensionID, allowFallback)
+                        dismiss()
+                    }
                 }
             }
         }
     }
+}
 
-    private func cancelHold() {
-        holdTask?.cancel()
-        holdTask = nil
-        isPressing = false
-        withAnimation(.easeOut(duration: 0.18)) {
-            cancelProgress = 0
+// MARK: - Failure Detail Sheet
+
+private struct DownloadFailureDetailSheet: View {
+    let info: DownloadFailureInfo
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("Причина") {
+                    Text(info.formattedUserMessage)
+                        .font(.body)
+                }
+                Section("Детали") {
+                    LabeledContent("Запрошенное качество", value: info.qualityRequested.title)
+                    LabeledContent("Автоперебор", value: info.autoFallbackUsed ? "Включён" : "Выключен")
+                }
+                if !info.technicalDetails.isEmpty {
+                    Section("Техническое описание") {
+                        Text(info.technicalDetails)
+                            .font(.caption.monospaced())
+                            .textSelection(.enabled)
+                    }
+                }
+            }
+            .navigationTitle("Ошибка загрузки")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Закрыть") { dismiss() }
+                }
+            }
         }
     }
+}
 
-    private func triggerCancel() {
-        holdTask?.cancel()
-        holdTask = nil
-        isPressing = false
-        cancelProgress = 0
-        let generator = UIImpactFeedbackGenerator(style: .medium)
-        generator.impactOccurred()
-        onCancel()
+// MARK: - Extension Settings Sheet
+
+private struct ExtensionSettingsSheet: View {
+    let ext: InstalledExtension
+    @ObservedObject var runtime: ExtensionRuntime
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var customEndpoint = ""
+    @State private var customApiKey = ""
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Пользовательский сервер") {
+                    TextField("Custom Endpoint URL", text: $customEndpoint)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+
+                    SecureField("API Key (необязательно)", text: $customApiKey)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                }
+
+                if runtime.signedSessionConfig(for: ext.id) != nil {
+                    Section("Сессия") {
+                        Button("Сбросить подписанную сессию", role: .destructive) {
+                            Task { await runtime.clearSignedSession(for: ext.id) }
+                        }
+                    }
+                }
+            }
+            .navigationTitle(ext.displayName)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Отмена") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Сохранить") {
+                        runtime.setCustomEndpoint(customEndpoint, for: ext.id)
+                        runtime.setCustomEndpointApiKey(customApiKey, for: ext.id)
+                        dismiss()
+                    }
+                }
+            }
+            .onAppear {
+                customEndpoint = runtime.customEndpoint(for: ext.id)
+                customApiKey = runtime.customEndpointApiKey(for: ext.id)
+            }
+        }
+    }
+}
+
+// MARK: - Debug Log Sheet
+
+private struct ExtensionDebugLogSheet: View {
+    @ObservedObject var runtime: ExtensionRuntime
+    @Environment(\.dismiss) private var dismiss
+    @State private var savedURL: URL?
+    @State private var saveError: String?
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 4) {
+                    ForEach(Array(runtime.debugLogEntries.enumerated()), id: \.offset) { _, line in
+                        Text(line)
+                            .font(.system(size: 11, design: .monospaced))
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                .padding()
+            }
+            .navigationTitle("Журнал плагинов")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Очистить", role: .destructive) {
+                        runtime.clearDebugLog()
+                    }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    HStack {
+                        Button {
+                            do {
+                                savedURL = try runtime.saveDebugLogToFile()
+                            } catch {
+                                saveError = error.localizedDescription
+                            }
+                        } label: {
+                            Image(systemName: "square.and.arrow.down")
+                        }
+                        Button("Готово") { dismiss() }
+                    }
+                }
+            }
+            .alert("Лог сохранён", isPresented: Binding(
+                get: { savedURL != nil },
+                set: { if !$0 { savedURL = nil } }
+            )) {
+                Button("ОК", role: .cancel) {}
+            } message: {
+                Text(savedURL?.lastPathComponent ?? "")
+            }
+            .alert("Ошибка сохранения", isPresented: Binding(
+                get: { saveError != nil },
+                set: { if !$0 { saveError = nil } }
+            )) {
+                Button("ОК", role: .cancel) {}
+            } message: {
+                Text(saveError ?? "")
+            }
+        }
     }
 }
