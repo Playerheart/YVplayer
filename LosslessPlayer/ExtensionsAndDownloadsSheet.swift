@@ -38,6 +38,9 @@ struct ExtensionsAndDownloadsSheet: View {
     @State private var duplicateCountdown = 10
     @State private var duplicateTimerTask: Task<Void, Never>?
 
+    @State private var qualityPromptCandidate: RemoteTrackCandidate?
+    @State private var inspectedErrorInfo: DownloadFailureInfo?
+
     fileprivate enum SheetTab: String, CaseIterable, Identifiable {
         case search = "Поиск"
         case installed = "Установленные"
@@ -236,6 +239,12 @@ struct ExtensionsAndDownloadsSheet: View {
             }) { context in
                 duplicateDecisionSheet(for: context)
             }
+            .sheet(item: $qualityPromptCandidate) { candidate in
+                qualitySelectionSheet(for: candidate)
+            }
+            .sheet(item: $inspectedErrorInfo) { info in
+                errorInspectorSheet(for: info)
+            }
             .alert(
                 "Загрузки",
                 isPresented: Binding(
@@ -260,6 +269,144 @@ struct ExtensionsAndDownloadsSheet: View {
                     await store.fetchRegistry()
                 }
             }
+        }
+    }
+
+    // MARK: - Quality Selection & Error Inspector Sheets
+
+    private func qualitySelectionSheet(for candidate: RemoteTrackCandidate) -> some View {
+        let errorInfo = runtime.failureInfo(for: candidate.id)
+
+        return NavigationStack {
+            List {
+                Section {
+                    Toggle("Автоперебор качества", isOn: $runtime.autoFallbackEnabled)
+
+                    if let errorInfo {
+                        Button {
+                            runtime.clearDownloadError(for: candidate.id)
+                            qualityPromptCandidate = nil
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                                inspectedErrorInfo = errorInfo
+                            }
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: "exclamationmark.circle.fill")
+                                    .foregroundStyle(.red)
+                                Text("Посмотреть ошибку")
+                                    .foregroundStyle(.red)
+                                    .fontWeight(.medium)
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                } footer: {
+                    Text("Если выбранное качество недоступно или произойдёт сбой, приложение автоматически переберёт доступные варианты ниже по списку.")
+                }
+
+                Section("Выберите качество") {
+                    ForEach(DownloadQualityOption.allCases) { option in
+                        Button {
+                            runtime.selectedDownloadQuality = option
+                            let fallback = runtime.autoFallbackEnabled
+                            qualityPromptCandidate = nil
+                            enqueueSingle(
+                                candidate,
+                                replaceExistingURL: nil,
+                                quality: option,
+                                allowFallback: fallback
+                            )
+                        } label: {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(option.shortTitle)
+                                        .font(.body.weight(.medium))
+                                        .foregroundStyle(.primary)
+                                    Text(option.title)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                if runtime.selectedDownloadQuality == option {
+                                    Image(systemName: "checkmark")
+                                        .font(.body.weight(.semibold))
+                                        .foregroundStyle(Color.accentColor)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .listStyle(.insetGrouped)
+            .navigationTitle(candidate.title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Отмена") {
+                        qualityPromptCandidate = nil
+                    }
+                }
+            }
+        }
+        .presentationDetents([.medium])
+        .presentationDragIndicator(.visible)
+    }
+
+    private func errorInspectorSheet(for info: DownloadFailureInfo) -> some View {
+        NavigationStack {
+            List {
+                Section("Сторона ошибки") {
+                    HStack(spacing: 10) {
+                        Image(systemName: errorSideIcon(info.side))
+                            .foregroundStyle(.red)
+                        Text(info.side.rawValue)
+                            .font(.body.weight(.semibold))
+                    }
+                }
+
+                Section("Причина") {
+                    Text(info.reason)
+                        .font(.body)
+                }
+
+                Section("Параметры попытки") {
+                    LabeledContent("Качество", value: info.qualityRequested.shortTitle)
+                    LabeledContent("Автоперебор", value: info.autoFallbackUsed ? "Включён" : "Выключен")
+                }
+
+                if !info.technicalDetails.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Section("Технические детали") {
+                        Text(info.technicalDetails)
+                            .font(.system(.caption, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                    }
+                }
+            }
+            .listStyle(.insetGrouped)
+            .navigationTitle("Ошибка загрузки")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Готово") {
+                        inspectedErrorInfo = nil
+                    }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+    }
+
+    private func errorSideIcon(_ side: DownloadFailureInfo.SourceSide) -> String {
+        switch side {
+        case .userDevice: return "wifi.exclamationmark"
+        case .serverProvider: return "server.rack"
+        case .qualityOrAccess: return "lock.slash"
+        case .appProcessing: return "waveform.badge.exclamationmark"
         }
     }
 
@@ -502,6 +649,9 @@ struct ExtensionsAndDownloadsSheet: View {
     private func candidateRow(_ candidate: RemoteTrackCandidate) -> some View {
         let isDownloading = runtime.downloadingCandidateIDs.contains(candidate.id)
         let isActiveDownload = runtime.activeDownloadCandidateID == candidate.id
+        let isQueued = runtime.isQueued(candidateID: candidate.id)
+        let hasFailure = runtime.failureInfo(for: candidate.id) != nil
+        let hasLyrics = runtime.hasLyrics(for: candidate.id)
         let isThisPreview = runtime.previewCandidateID == candidate.id
         let isThisPreviewLoading = isThisPreview && runtime.isPreviewLoading
         let isThisPreviewPlaying = isThisPreview && runtime.isPreviewPlaying
@@ -524,6 +674,14 @@ struct ExtensionsAndDownloadsSheet: View {
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
                         .background(Color.secondary.opacity(0.18), in: Capsule())
+
+                    if hasLyrics {
+                        Text("Т")
+                            .font(.caption2.weight(.semibold))
+                            .frame(width: 17, height: 17)
+                            .background(Color.secondary.opacity(0.18), in: Circle())
+                            .accessibilityLabel("Есть текст песни")
+                    }
 
                     Text(candidate.extensionID)
                         .font(.caption2)
@@ -560,11 +718,31 @@ struct ExtensionsAndDownloadsSheet: View {
             }
 
             if isActiveDownload, let progress = runtime.activeDownloadProgress {
-                DownloadProgressRing(progress: progress, size: 34, lineWidth: 2.8, showPercentText: true)
-            } else if isDownloading {
-                Image(systemName: "clock.circle")
-                    .font(.system(size: 24))
-                    .foregroundStyle(.secondary)
+                CancelHoldDownloadButton(size: 34, onCancel: {
+                    runtime.cancelDownload(for: candidate.id)
+                }) {
+                    DownloadProgressRing(progress: progress, size: 34, lineWidth: 2.8, showPercentText: true)
+                }
+                .accessibilityLabel("Загрузка \(candidate.title). Удерживайте 3 секунды для отмены")
+            } else if isDownloading || isQueued {
+                CancelHoldDownloadButton(size: 30, onCancel: {
+                    runtime.cancelDownload(for: candidate.id)
+                }) {
+                    Image(systemName: "clock.circle")
+                        .font(.system(size: 24))
+                        .foregroundStyle(.secondary)
+                }
+                .accessibilityLabel("В очереди \(candidate.title). Удерживайте 3 секунды для отмены")
+            } else if hasFailure {
+                Button {
+                    qualityPromptCandidate = candidate
+                } label: {
+                    Image(systemName: "exclamationmark.circle.fill")
+                        .font(.system(size: 26))
+                        .foregroundStyle(.red)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Ошибка загрузки \(candidate.title). Нажмите для выбора качества или просмотра ошибки")
             } else if let existingURL {
                 Button {
                     pendingDuplicate = DuplicatePromptContext(candidate: candidate, existingURL: existingURL)
@@ -577,13 +755,13 @@ struct ExtensionsAndDownloadsSheet: View {
                 .accessibilityLabel("Уже в библиотеке, скачать повторно \(candidate.title)")
             } else {
                 Button {
-                    enqueueSingle(candidate, replaceExistingURL: nil)
+                    qualityPromptCandidate = candidate
                 } label: {
                     Image(systemName: "arrow.down.circle.fill")
                         .font(.system(size: 26))
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Скачать \(candidate.title)")
+                .accessibilityLabel("Выбрать качество и скачать \(candidate.title)")
             }
         }
         .padding(.vertical, 2)
@@ -980,11 +1158,19 @@ struct ExtensionsAndDownloadsSheet: View {
         }
     }
 
-    private func enqueueSingle(_ candidate: RemoteTrackCandidate, replaceExistingURL: URL?, allowAutoVerify: Bool = true) {
+    private func enqueueSingle(
+        _ candidate: RemoteTrackCandidate,
+        replaceExistingURL: URL?,
+        quality: DownloadQualityOption? = nil,
+        allowFallback: Bool? = nil,
+        allowAutoVerify: Bool = true
+    ) {
         runtime.enqueueDownloads(
             [candidate],
             to: tracksDirectory,
             store: store,
+            quality: quality,
+            allowFallback: allowFallback,
             replaceExistingURL: replaceExistingURL
         ) { result in
             switch result {
@@ -995,13 +1181,22 @@ struct ExtensionsAndDownloadsSheet: View {
             case .failure(SignedSessionError.verificationRequired):
                 if allowAutoVerify {
                     verifySession(for: candidate.extensionID) {
-                        enqueueSingle(candidate, replaceExistingURL: replaceExistingURL, allowAutoVerify: false)
+                        enqueueSingle(
+                            candidate,
+                            replaceExistingURL: replaceExistingURL,
+                            quality: quality,
+                            allowFallback: allowFallback,
+                            allowAutoVerify: false
+                        )
                     }
                 } else {
                     runtime.lastStatus = "Требуется повторная проверка для \(candidate.extensionID)."
                 }
-            case .failure(let error):
-                localAlertMessage = error.localizedDescription
+            case .failure(is CancellationError):
+                break
+            case .failure:
+                // Error is stored in runtime.failedDownloadErrors[candidate.id] and shown via red "!" icon
+                break
             }
         }
     }
@@ -1011,15 +1206,20 @@ struct ExtensionsAndDownloadsSheet: View {
         runtime.enqueueDownloads(
             candidates,
             to: tracksDirectory,
-            store: store
+            store: store,
+            quality: runtime.selectedDownloadQuality,
+            allowFallback: runtime.autoFallbackEnabled
         ) { result in
             switch result {
             case .success(let savedURL):
                 Task {
                     await onTrackDownloaded(savedURL)
                 }
-            case .failure(let error):
-                localAlertMessage = error.localizedDescription
+            case .failure(is CancellationError):
+                break
+            case .failure:
+                // Failed item gets red "!" badge; queue moves on to the next item automatically
+                break
             }
         }
     }
@@ -1124,5 +1324,82 @@ struct DownloadProgressRing: View {
         }
         .frame(width: size, height: size)
         .animation(.easeOut(duration: 0.15), value: clamped)
+    }
+}
+
+private struct CancelHoldDownloadButton<Content: View>: View {
+    let size: CGFloat
+    let holdDuration: TimeInterval = 3.0
+    let onCancel: () -> Void
+    @ViewBuilder let content: () -> Content
+
+    @State private var isPressing = false
+    @State private var cancelProgress: CGFloat = 0
+    @State private var holdTask: Task<Void, Never>?
+
+    var body: some View {
+        ZStack {
+            content()
+
+            if isPressing || cancelProgress > 0 {
+                Circle()
+                    .trim(from: 0, to: cancelProgress)
+                    .stroke(Color.red, style: StrokeStyle(lineWidth: 3.0, lineCap: .round))
+                    .rotationEffect(.degrees(-90))
+                    .frame(width: size + 6, height: size + 6)
+            }
+        }
+        .frame(width: size + 6, height: size + 6)
+        .contentShape(Circle())
+        .onLongPressGesture(minimumDuration: holdDuration, maximumDistance: 30, pressing: { pressing in
+            if pressing {
+                startHold()
+            } else {
+                cancelHold()
+            }
+        }, perform: {
+            triggerCancel()
+        })
+        .onDisappear {
+            holdTask?.cancel()
+            holdTask = nil
+        }
+    }
+
+    private func startHold() {
+        holdTask?.cancel()
+        isPressing = true
+        cancelProgress = 0
+        withAnimation(.linear(duration: holdDuration)) {
+            cancelProgress = 1.0
+        }
+        holdTask = Task {
+            try? await Task.sleep(nanoseconds: UInt64(holdDuration * 1_000_000_000))
+            if Task.isCancelled { return }
+            await MainActor.run {
+                if isPressing {
+                    triggerCancel()
+                }
+            }
+        }
+    }
+
+    private func cancelHold() {
+        holdTask?.cancel()
+        holdTask = nil
+        isPressing = false
+        withAnimation(.easeOut(duration: 0.18)) {
+            cancelProgress = 0
+        }
+    }
+
+    private func triggerCancel() {
+        holdTask?.cancel()
+        holdTask = nil
+        isPressing = false
+        cancelProgress = 0
+        let generator = UIImpactFeedbackGenerator(style: .medium)
+        generator.impactOccurred()
+        onCancel()
     }
 }
