@@ -768,6 +768,26 @@ struct DiagnosticsSheet: View {
     @ObservedObject var diagnostics: HardwareDiagnosticsManager
     @Environment(\.dismiss) private var dismiss
 
+    @State private var selectedBufferMs: Double = 0
+    @State private var selectedChannels: Int = 0
+
+    private let bufferOptions: [(title: String, value: Double)] = [
+        ("Авто", 0),
+        ("5 мс", 5),
+        ("10 мс", 10),
+        ("20 мс", 20),
+        ("40 мс", 40),
+        ("80 мс", 80)
+    ]
+
+    private let channelOptions: [(title: String, value: Int)] = [
+        ("Авто", 0),
+        ("2 (Стерео)", 2),
+        ("4 канала", 4),
+        ("6 каналов", 6),
+        ("8 каналов", 8)
+    ]
+
     private var estimatedVolumeDB: Double {
         let outputVolume = Double(AVAudioSession.sharedInstance().outputVolume)
         guard outputVolume > 0.001, audio.rmsDBFS > -90 else { return 0 }
@@ -793,11 +813,97 @@ struct DiagnosticsSheet: View {
                     }
                 }
 
+                Section {
+                    Toggle("Автосмена частоты под трек", isOn: $audio.autoSampleRateEnabled)
+                    Toggle("Обход tap (режим Bit-Perfect)", isOn: $audio.isBitPerfectBypassTapEnabled)
+
+                    Picker("Буфер I/O (запрос)", selection: $selectedBufferMs) {
+                        ForEach(bufferOptions, id: \.value) { option in
+                            Text(option.title).tag(option.value)
+                        }
+                    }
+                    .onChange(of: selectedBufferMs) { _, newValue in
+                        audio.setPreferredIOBufferMs(newValue > 0 ? newValue : nil)
+                    }
+
+                    Picker("Каналы (запрос)", selection: $selectedChannels) {
+                        ForEach(channelOptions, id: \.value) { option in
+                            Text(option.title).tag(option.value)
+                        }
+                    }
+                    .onChange(of: selectedChannels) { _, newValue in
+                        audio.setPreferredOutputChannels(newValue > 0 ? newValue : nil)
+                    }
+                } header: {
+                    Text("Управление USB-ЦАП и трактом")
+                } footer: {
+                    Text("В режиме обхода tap отключается на экране обложки для снижения нагрузки. На экранах визуализатора и спектрограммы tap включается автоматически.")
+                }
+
                 Section("Живой PCM-перехват (AVAudioEngine tap)") {
                     LabeledContent("Частота файла", value: String(format: "%.0f Гц / %d кан.", audio.fileSampleRate, audio.fileChannels))
-                    LabeledContent("Поток микшера", value: String(format: "%.0f Гц / %d кан.", audio.tapSampleRate, audio.tapChannels))
-                    LabeledContent("Размер буфера", value: "\(audio.tapFrameLength) фреймов")
-                    LabeledContent("Пик / RMS", value: String(format: "%.1f / %.1f dBFS", audio.peakDBFS, audio.rmsDBFS))
+                    if audio.isBitPerfectBypassTapEnabled {
+                        LabeledContent("Поток микшера", value: "tap отключён (Bit-Perfect)")
+                    } else {
+                        LabeledContent("Поток микшера", value: String(format: "%.0f Гц / %d кан.", audio.tapSampleRate, audio.tapChannels))
+                        LabeledContent("Размер буфера", value: "\(audio.tapFrameLength) фреймов")
+                        LabeledContent("Пик / RMS", value: String(format: "%.1f / %.1f dBFS", audio.peakDBFS, audio.rmsDBFS))
+                    }
+                }
+
+                Section("MFi-аксессуары (ExternalAccessory)") {
+                    if diagnostics.eaAccessories.isEmpty {
+                        Text("Нет подключённых MFi-устройств")
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(diagnostics.eaAccessories, id: \.connectionID) { acc in
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(acc.name.isEmpty ? "Без названия" : acc.name)
+                                    .font(.body)
+                                Text("\(acc.manufacturer) • \(acc.modelNumber)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
+
+                Section("Bluetooth LE (управление ЦАП)") {
+                    LabeledContent("Состояние", value: diagnostics.bluetoothStateText)
+                    Toggle("Скрывать без имени", isOn: $diagnostics.hideUnnamedBLEDevices)
+
+                    Button {
+                        if diagnostics.isScanningBLE {
+                            diagnostics.stopBLEScan()
+                        } else {
+                            diagnostics.startBLEScan()
+                        }
+                    } label: {
+                        HStack {
+                            Text(diagnostics.isScanningBLE ? "Остановить скан BLE" : "Запустить скан BLE")
+                            Spacer()
+                            if diagnostics.isScanningBLE {
+                                ProgressView()
+                            }
+                        }
+                    }
+
+                    ForEach(diagnostics.bleDevices) { device in
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(device.name)
+                                    .font(.subheadline.weight(.medium))
+                                    .lineLimit(1)
+                                Text(device.isConnectable ? "Подключаемое" : "Только реклама")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Text("\(device.rssi) dBm")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                 }
             }
             .navigationTitle("Диагностика")
