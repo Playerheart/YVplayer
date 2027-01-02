@@ -84,6 +84,17 @@ final class AudioEngineManager: ObservableObject {
     @Published var peakDBFS: Float = -96.0
     @Published var rmsDBFS: Float = -96.0
 
+    @Published var autoSampleRateEnabled = true
+    @Published var isBitPerfectBypassTapEnabled = false {
+        didSet {
+            if isBitPerfectBypassTapEnabled && activeVisualMode == .artwork {
+                removeOutputTap()
+            } else if isEngineConfigured {
+                installOutputTapIfNeeded()
+            }
+        }
+    }
+
     static let visualizerBandCount = 48
     static let spectrogramHistoryDepth = 26
     @Published var spectrumBands: [Float] = Array(repeating: 0, count: 48)
@@ -117,6 +128,8 @@ final class AudioEngineManager: ObservableObject {
     private var scheduleToken = UUID()
     private var currentActivity: Activity<PlaybackActivityAttributes>?
     private var lastActivityUpdate: Date = .distantPast
+    private var preferredIOBufferDurationSec: TimeInterval?
+    private var preferredOutputChannels: Int?
 
     private var shuffleWasEnabledBeforeRepeatOne = false
     private var playbackHistory: [TrackItem] = []
@@ -138,14 +151,20 @@ final class AudioEngineManager: ObservableObject {
 
         NotificationCenter.default.addObserver(
             self,
-            selector: #selector(handleRouteChange),
+            selector: #selector(handleRouteChange(_:)),
             name: AVAudioSession.routeChangeNotification,
             object: nil
         )
         NotificationCenter.default.addObserver(
             self,
-            selector: #selector(handleInterruption),
+            selector: #selector(handleInterruption(_:)),
             name: AVAudioSession.interruptionNotification,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleMediaServicesReset),
+            name: AVAudioSession.mediaServicesWereResetNotification,
             object: nil
         )
         NotificationCenter.default.addObserver(
@@ -171,7 +190,32 @@ final class AudioEngineManager: ObservableObject {
         activeVisualMode = mode
         if mode == .artwork {
             spectrumBands = Array(repeating: 0, count: Self.visualizerBandCount)
+            if isBitPerfectBypassTapEnabled {
+                removeOutputTap()
+            }
+        } else if isEngineConfigured {
+            installOutputTapIfNeeded()
         }
+    }
+
+    func setPreferredIOBufferMs(_ milliseconds: Double?) {
+        if let milliseconds, milliseconds > 0 {
+            preferredIOBufferDurationSec = milliseconds / 1000.0
+            try? session.setPreferredIOBufferDuration(milliseconds / 1000.0)
+        } else {
+            preferredIOBufferDurationSec = nil
+        }
+        updateRouteInfo()
+    }
+
+    func setPreferredOutputChannels(_ channels: Int?) {
+        if let channels, channels > 0 {
+            preferredOutputChannels = channels
+            try? session.setPreferredOutputNumberOfChannels(channels)
+        } else {
+            preferredOutputChannels = nil
+        }
+        updateRouteInfo()
     }
 
     func toggleRepeatMode() {
@@ -322,11 +366,20 @@ final class AudioEngineManager: ObservableObject {
         }
     }
 
-    private func configureSession() {
+    private func configureSession(targetSampleRate: Double? = nil) {
         do {
             try session.setCategory(.playback, mode: .default)
-            try? session.setPreferredSampleRate(48000)
+            if autoSampleRateEnabled, let target = targetSampleRate ?? (fileSampleRate > 0 ? fileSampleRate : nil), target > 0 {
+                try? session.setPreferredSampleRate(target)
+            }
+            if let bufferSec = preferredIOBufferDurationSec, bufferSec > 0 {
+                try? session.setPreferredIOBufferDuration(bufferSec)
+            }
+            if let channels = preferredOutputChannels, channels > 0 {
+                try? session.setPreferredOutputNumberOfChannels(channels)
+            }
             try session.setActive(true)
+            updateRouteInfo()
             errorMessage = nil
         } catch {
             errorMessage = "Ошибка AVAudioSession: \(error.localizedDescription)"
@@ -343,6 +396,10 @@ final class AudioEngineManager: ObservableObject {
     }
 
     private func installOutputTapIfNeeded() {
+        if isBitPerfectBypassTapEnabled && activeVisualMode == .artwork {
+            removeOutputTap()
+            return
+        }
         guard !isTapInstalled else { return }
         let mixer = engine.mainMixerNode
         let format = mixer.outputFormat(forBus: 0)
@@ -477,7 +534,6 @@ final class AudioEngineManager: ObservableObject {
             let amplitude = sqrt(max(blendedPower, 0)) * normScale
             let rawDB = 20.0 * log10(max(amplitude, 1e-6))
 
-            // Лёгкий наклон в сторону СЧ/ВЧ (+12 дБ к верхнему краю) для баланса как в EQ AirPods
             let tiltDB = t0 * 12.0
             let adjustedDB = rawDB + tiltDB
 
@@ -495,8 +551,8 @@ final class AudioEngineManager: ObservableObject {
         isTapInstalled = false
     }
 
-    private func startEngineIfNeeded() {
-        configureSession()
+    private func startEngineIfNeeded(targetSampleRate: Double? = nil) {
+        configureSession(targetSampleRate: targetSampleRate)
         setupEngineIfNeeded()
         guard !engine.isRunning else { return }
         do {
@@ -509,13 +565,21 @@ final class AudioEngineManager: ObservableObject {
     func loadAndPlay(track: TrackItem, url: URL) {
         do {
             let file = try AVAudioFile(forReading: url)
+            let trackSampleRate = file.fileFormat.sampleRate
+            let sampleRateChanged = abs(trackSampleRate - fileSampleRate) > 1.0
+
+            configureSession(targetSampleRate: trackSampleRate)
+            if sampleRateChanged && engine.isRunning {
+                removeOutputTap()
+                engine.stop()
+            }
             setupEngineIfNeeded()
             scheduleToken = UUID()
             playerNode.stop()
 
             audioFile = file
             totalFrames = file.length
-            fileSampleRate = file.fileFormat.sampleRate
+            fileSampleRate = trackSampleRate
             fileChannels = Int(file.fileFormat.channelCount)
             seekFrameOffset = 0
             duration = fileSampleRate > 0 ? Double(totalFrames) / fileSampleRate : 0
@@ -530,10 +594,11 @@ final class AudioEngineManager: ObservableObject {
 
             engine.disconnectNodeOutput(playerNode)
             engine.connect(playerNode, to: engine.mainMixerNode, format: file.processingFormat)
+            installOutputTapIfNeeded()
 
             extractArtwork(from: url)
             scheduleFrom(frame: 0)
-            startEngineIfNeeded()
+            startEngineIfNeeded(targetSampleRate: trackSampleRate)
             playerNode.play()
             isPlaying = true
             startTimer()
@@ -641,7 +706,7 @@ final class AudioEngineManager: ObservableObject {
 
     func play() {
         guard audioFile != nil else { return }
-        startEngineIfNeeded()
+        startEngineIfNeeded(targetSampleRate: fileSampleRate > 0 ? fileSampleRate : nil)
         if currentTime == 0 && seekFrameOffset == 0 {
             scheduleFrom(frame: 0)
         }
@@ -672,7 +737,7 @@ final class AudioEngineManager: ObservableObject {
         scheduleFrom(frame: targetFrame)
 
         if wasPlaying {
-            startEngineIfNeeded()
+            startEngineIfNeeded(targetSampleRate: file.fileFormat.sampleRate)
             playerNode.play()
         }
         updateNowPlayingInfo()
@@ -750,7 +815,7 @@ final class AudioEngineManager: ObservableObject {
             isPlaying: isPlaying,
             currentTime: currentTime,
             duration: duration,
-            sampleRate: fileSampleRate > 0 ? fileSampleRate : sessionSampleRate,
+            sampleRate: sessionSampleRate > 0 ? sessionSampleRate : fileSampleRate,
             peakDBFS: peakDBFS
         )
 
@@ -798,11 +863,19 @@ final class AudioEngineManager: ObservableObject {
         }
     }
 
-    @objc private func handleRouteChange() {
+    @objc private func handleRouteChange(_ notification: Notification) {
+        let reasonValue = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
+        let reason = reasonValue.flatMap(AVAudioSession.RouteChangeReason.init(rawValue:))
+
         DispatchQueue.main.async {
+            if reason == .oldDeviceUnavailable && self.isPlaying {
+                self.pause()
+            } else if reason == .newDeviceAvailable && self.fileSampleRate > 0 {
+                self.configureSession(targetSampleRate: self.fileSampleRate)
+            }
             self.updateRouteInfo()
             if self.isPlaying && !self.engine.isRunning {
-                self.startEngineIfNeeded()
+                self.startEngineIfNeeded(targetSampleRate: self.fileSampleRate > 0 ? self.fileSampleRate : nil)
                 self.playerNode.play()
             }
             self.startOrUpdateLiveActivity(force: true)
@@ -813,13 +886,57 @@ final class AudioEngineManager: ObservableObject {
         guard let info = notification.userInfo,
               let typeValue = info[AVAudioSessionInterruptionTypeKey] as? UInt,
               let type = AVAudioSession.InterruptionType(rawValue: typeValue) else { return }
-        if type == .began {
-            DispatchQueue.main.async {
+
+        DispatchQueue.main.async {
+            switch type {
+            case .began:
                 self.isPlaying = false
                 self.timer?.invalidate()
                 self.updateNowPlayingInfo()
                 self.startOrUpdateLiveActivity(force: true)
+            case .ended:
+                let optionsValue = info[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+                let options = AVAudioSession.InterruptionOptions(rawValue: optionsValue)
+                if options.contains(.shouldResume), self.audioFile != nil {
+                    self.play()
+                } else {
+                    self.configureSession(targetSampleRate: self.fileSampleRate > 0 ? self.fileSampleRate : nil)
+                }
+            @unknown default:
+                break
             }
+        }
+    }
+
+    @objc private func handleMediaServicesReset() {
+        DispatchQueue.main.async {
+            let wasPlaying = self.isPlaying
+            let savedTime = self.currentTime
+            self.timer?.invalidate()
+            self.removeOutputTap()
+            self.engine.stop()
+            self.isEngineConfigured = false
+            self.isTapInstalled = false
+
+            self.configureSession(targetSampleRate: self.fileSampleRate > 0 ? self.fileSampleRate : nil)
+            self.setupEngineIfNeeded()
+
+            if let file = self.audioFile {
+                self.engine.disconnectNodeOutput(self.playerNode)
+                self.engine.connect(self.playerNode, to: self.engine.mainMixerNode, format: file.processingFormat)
+                self.installOutputTapIfNeeded()
+                let targetFrame = AVAudioFramePosition(max(0, min(savedTime, self.duration)) * file.fileFormat.sampleRate)
+                self.scheduleFrom(frame: targetFrame)
+                if wasPlaying {
+                    self.startEngineIfNeeded(targetSampleRate: file.fileFormat.sampleRate)
+                    self.playerNode.play()
+                    self.isPlaying = true
+                    self.startTimer()
+                }
+            }
+            self.updateRouteInfo()
+            self.updateNowPlayingInfo()
+            self.startOrUpdateLiveActivity(force: true)
         }
     }
 
