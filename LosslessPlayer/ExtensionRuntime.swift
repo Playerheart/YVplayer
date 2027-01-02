@@ -7,6 +7,54 @@ import Combine
 import AuthenticationServices
 import UIKit
 
+// MARK: - Download Quality & Error Models
+
+enum DownloadQualityOption: String, CaseIterable, Identifiable, Codable {
+    case hiResLossless = "HI_RES_LOSSLESS"
+    case hiRes = "HI_RES"
+    case lossless = "LOSSLESS"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .hiResLossless: return "Hi-Res Lossless (до 24-bit / 192 kHz)"
+        case .hiRes: return "Hi-Res (24-bit / 96 kHz)"
+        case .lossless: return "Lossless (16-bit / 44.1 kHz)"
+        }
+    }
+
+    var shortTitle: String {
+        switch self {
+        case .hiResLossless: return "Hi-Res Max"
+        case .hiRes: return "Hi-Res"
+        case .lossless: return "CD Lossless"
+        }
+    }
+}
+
+struct DownloadFailureInfo: Identifiable, Equatable {
+    enum SourceSide: String {
+        case userDevice = "Со стороны устройства / сети"
+        case serverProvider = "Со стороны сервера / провайдера"
+        case qualityOrAccess = "Ограничение качества или доступа"
+        case appProcessing = "Ошибка обработки файла в приложении"
+    }
+
+    let id: UUID
+    let candidateID: String
+    let side: SourceSide
+    let reason: String
+    let technicalDetails: String
+    let qualityRequested: DownloadQualityOption
+    let autoFallbackUsed: Bool
+    let timestamp: Date
+
+    var formattedUserMessage: String {
+        "\(side.rawValue)\n\n\(reason)"
+    }
+}
+
 private final class WebAuthContextProvider: NSObject, ASWebAuthenticationPresentationContextProviding {
     func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
         UIApplication.shared.connectedScenes
@@ -39,12 +87,15 @@ final class ExtensionRuntime: ObservableObject {
         let id: UUID
         let candidate: RemoteTrackCandidate
         let tracksDirectory: URL
+        let quality: DownloadQualityOption
+        let allowFallback: Bool
         let replaceExistingURL: URL?
         let completion: (Result<URL, Error>) -> Void
     }
 
     @Published private(set) var isSearching = false
     @Published private(set) var downloadingCandidateIDs: Set<String> = []
+    @Published private(set) var queuedCandidateIDs: Set<String> = []
     @Published private(set) var activeDownloadCandidateID: String?
     @Published private(set) var activeDownloadProgress: Double?
     @Published private(set) var queuedDownloadCount: Int = 0
@@ -60,12 +111,27 @@ final class ExtensionRuntime: ObservableObject {
     @Published private(set) var isPreviewPlaying = false
     @Published private(set) var previewError: String?
 
+    // Quality selection & error tracking
+    @Published var selectedDownloadQuality: DownloadQualityOption {
+        didSet {
+            UserDefaults.standard.set(selectedDownloadQuality.rawValue, forKey: Self.qualityPreferenceKey)
+        }
+    }
+    @Published var autoFallbackEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(autoFallbackEnabled, forKey: Self.autoFallbackPreferenceKey)
+        }
+    }
+    @Published private(set) var failedDownloadErrors: [String: DownloadFailureInfo] = [:]
+    @Published private(set) var lyricsAvailableCandidateIDs: Set<String> = []
+
     private let fm = FileManager.default
     private let workerQueue = DispatchQueue(label: "losslessplayer.extension.runtime", qos: .userInitiated)
     private var lastSearchExtensions: [String: InstalledExtension] = [:]
 
     private var downloadQueue: [QueuedDownloadItem] = []
     private var queueProcessorTask: Task<Void, Never>?
+    private var activeDownloadTask: Task<URL, Error>?
     private weak var activeStore: ExtensionStore?
 
     private var previewPlayer: AVPlayer?
@@ -77,6 +143,11 @@ final class ExtensionRuntime: ObservableObject {
     nonisolated(unsafe) private var rawLogEntries: [String] = []
     nonisolated private let maxLogEntries = 2000
     nonisolated private let maxBodyLogLength = 8000
+
+    nonisolated private let cancelLock = NSLock()
+    nonisolated(unsafe) private var cancelledCandidateIDs: Set<String> = []
+    nonisolated(unsafe) private var currentBridgeCandidateID: String?
+    nonisolated(unsafe) private var activeDownloadURLTask: URLSessionTask?
 
     nonisolated private let sessionLock = NSLock()
     nonisolated(unsafe) private var signedSessionClients: [String: SignedSessionClient] = [:]
@@ -90,6 +161,8 @@ final class ExtensionRuntime: ObservableObject {
     nonisolated private static let settingsPrefix = "losslessplayer.ext.settings."
     nonisolated private static let sessionConfigPrefix = "losslessplayer.ext.signedSession.config."
     nonisolated private static let sessionRecordPrefix = "losslessplayer.ext.signedSession.record."
+    nonisolated private static let qualityPreferenceKey = "losslessplayer.ext.downloadQuality"
+    nonisolated private static let autoFallbackPreferenceKey = "losslessplayer.ext.autoFallback"
 
     nonisolated private static let logTimestampFormatter: DateFormatter = {
         let f = DateFormatter()
@@ -104,6 +177,143 @@ final class ExtensionRuntime: ObservableObject {
         f.dateFormat = "yyyy-MM-dd_HH-mm-ss"
         return f
     }()
+
+    init() {
+        let rawQuality = UserDefaults.standard.string(forKey: Self.qualityPreferenceKey) ?? ""
+        self.selectedDownloadQuality = DownloadQualityOption(rawValue: rawQuality) ?? .hiResLossless
+        if UserDefaults.standard.object(forKey: Self.autoFallbackPreferenceKey) == nil {
+            self.autoFallbackEnabled = true
+        } else {
+            self.autoFallbackEnabled = UserDefaults.standard.bool(forKey: Self.autoFallbackPreferenceKey)
+        }
+    }
+
+    // MARK: - Download State Helpers
+
+    func failureInfo(for candidateID: String) -> DownloadFailureInfo? {
+        failedDownloadErrors[candidateID]
+    }
+
+    func clearDownloadError(for candidateID: String) {
+        failedDownloadErrors.removeValue(forKey: candidateID)
+    }
+
+    func hasLyrics(for candidateID: String) -> Bool {
+        lyricsAvailableCandidateIDs.contains(candidateID)
+    }
+
+    func isQueued(candidateID: String) -> Bool {
+        queuedCandidateIDs.contains(candidateID)
+    }
+
+    func isActivelyDownloading(candidateID: String) -> Bool {
+        activeDownloadCandidateID == candidateID
+    }
+
+    func cancelDownload(for candidateID: String) {
+        // 1. Remove from queue if waiting
+        let beforeCount = downloadQueue.count
+        downloadQueue.removeAll { item in
+            if item.candidate.id == candidateID {
+                item.completion(.failure(CancellationError()))
+                return true
+            }
+            return false
+        }
+        if downloadQueue.count != beforeCount {
+            queuedCandidateIDs.remove(candidateID)
+            downloadingCandidateIDs.remove(candidateID)
+            queuedDownloadCount = downloadQueue.count
+            appendLog(level: "INFO", category: "DOWNLOAD", message: "Отменено из очереди: id=\(candidateID)")
+        }
+
+        // 2. Cancel if currently active
+        if activeDownloadCandidateID == candidateID {
+            cancelLock.withLock {
+                cancelledCandidateIDs.insert(candidateID)
+                activeDownloadURLTask?.cancel()
+            }
+            activeDownloadTask?.cancel()
+            activeDownloadTask = nil
+            downloadingCandidateIDs.remove(candidateID)
+            activeDownloadCandidateID = nil
+            activeDownloadProgress = nil
+            activeOperationStatus = nil
+            appendLog(level: "INFO", category: "DOWNLOAD", message: "Активная загрузка отменена пользователем: id=\(candidateID)")
+        }
+    }
+
+    nonisolated private func isCandidateCancelled(_ candidateID: String?) -> Bool {
+        guard let candidateID else { return false }
+        return cancelLock.withLock {
+            cancelledCandidateIDs.contains(candidateID)
+        }
+    }
+
+    nonisolated private func clearCancellationFlag(for candidateID: String) {
+        cancelLock.withLock {
+            _ = cancelledCandidateIDs.remove(candidateID)
+        }
+    }
+
+    nonisolated private static func buildFailureInfo(
+        for candidateID: String,
+        error: Error,
+        quality: DownloadQualityOption,
+        autoFallback: Bool
+    ) -> DownloadFailureInfo {
+        let raw = error.localizedDescription
+        let lower = raw.lowercased()
+
+        let side: DownloadFailureInfo.SourceSide
+        let reason: String
+
+        if error is SignedSessionError, lower.contains("verify_required") {
+            side = .qualityOrAccess
+            reason = "Требуется подтверждение устройства (проверка безопасности провайдера). Откройте проверку и повторите загрузку."
+        } else if lower.contains("clock_skew") {
+            side = .userDevice
+            reason = "Время на вашем устройстве отличается от серверного. Включите автоматическую настройку даты и времени."
+        } else if lower.contains("offline") || lower.contains("internet") || lower.contains("timed out") || lower.contains("timeout") || lower.contains("network") || lower.contains("nsurlerrordomain") || lower.contains("-1009") || lower.contains("-1001") || lower.contains("-1103") {
+            side = .userDevice
+            reason = "Проблема соединения с интернетом или обрыв ответа при передаче данных. Проверьте сеть и попробуйте снова."
+        } else if lower.contains("quality_unavailable") || lower.contains("16-bit") || lower.contains("no hi-res") || lower.contains("requested quality") {
+            side = .qualityOrAccess
+            reason = "Трек недоступен в выбранном качестве (\(quality.shortTitle)). Включите автоперебор качества или выберите уровень ниже."
+        } else if lower.contains("http 429") || lower.contains("rate_limit") || lower.contains("v2_busy") || lower.contains("server_busy") {
+            side = .serverProvider
+            reason = "Сервер сейчас перегружен запросами. Подождите немного и повторите загрузку."
+        } else if lower.contains("http 401") || lower.contains("http 403") || lower.contains("ticket") || lower.contains("session") {
+            side = .qualityOrAccess
+            reason = "Сессия или токен доступа устарели либо отклонены провайдером."
+        } else if lower.contains("http 404") || lower.contains("not found") || lower.contains("no verified") {
+            side = .serverProvider
+            reason = "Трек не найден на стороне выбранного источника."
+        } else if lower.contains("http 5") || lower.contains("provider_unavailable") || lower.contains("all qobuz download providers failed") {
+            side = .serverProvider
+            reason = "Сервер источника временно недоступен или вернул ошибку при выдаче ссылки."
+        } else if lower.contains("preview-length") || lower.contains("duration mismatch") {
+            side = .serverProvider
+            reason = "Источник вернул короткое превью вместо полного трека."
+        } else if lower.contains("alac") || lower.contains("аудиодорожка") || lower.contains("конвертац") {
+            side = .appProcessing
+            reason = "Не удалось обработать или сконвертировать скачанный аудиофайл в ALAC."
+        } else {
+            side = .serverProvider
+            reason = raw.isEmpty ? "Неизвестная ошибка загрузки." : raw
+        }
+
+        return DownloadFailureInfo(
+            id: UUID(),
+            candidateID: candidateID,
+            side: side,
+            reason: reason,
+            technicalDetails: raw,
+            qualityRequested: quality,
+            autoFallbackUsed: autoFallback,
+            timestamp: Date()
+        )
+    }
 
     // MARK: - Preview (Direct Streaming via preview_url)
 
@@ -614,8 +824,11 @@ final class ExtensionRuntime: ObservableObject {
             ensureSignedSessionConfigured(for: ext, store: store)
 
             do {
-                let items = try await executeSearch(query: trimmed, script: script, ext: ext)
-                appendLog(level: "INFO", category: ext.id, message: "Поиск завершён, получено кандидатов: \(items.count)")
+                let (items, lyricsIDs) = try await executeSearch(query: trimmed, script: script, ext: ext)
+                if !lyricsIDs.isEmpty {
+                    lyricsAvailableCandidateIDs.formUnion(lyricsIDs)
+                }
+                appendLog(level: "INFO", category: ext.id, message: "Поиск завершён, получено кандидатов: \(items.count), с текстом: \(lyricsIDs.count)")
                 allResults.append(contentsOf: items)
             } catch {
                 failedCount += 1
@@ -637,18 +850,26 @@ final class ExtensionRuntime: ObservableObject {
         _ candidates: [RemoteTrackCandidate],
         to tracksDirectory: URL,
         store: ExtensionStore,
+        quality: DownloadQualityOption? = nil,
+        allowFallback: Bool? = nil,
         replaceExistingURL: URL? = nil,
         onTrackFinished: (@MainActor (Result<URL, Error>) -> Void)? = nil
     ) {
         guard !candidates.isEmpty else { return }
         activeStore = store
+        let resolvedQuality = quality ?? selectedDownloadQuality
+        let resolvedFallback = allowFallback ?? autoFallbackEnabled
 
         for (index, candidate) in candidates.enumerated() {
+            clearDownloadError(for: candidate.id)
+            clearCancellationFlag(for: candidate.id)
             let replaceURL = (index == 0) ? replaceExistingURL : nil
             let item = QueuedDownloadItem(
                 id: UUID(),
                 candidate: candidate,
                 tracksDirectory: tracksDirectory,
+                quality: resolvedQuality,
+                allowFallback: resolvedFallback,
                 replaceExistingURL: replaceURL,
                 completion: { result in
                     Task { @MainActor in
@@ -657,6 +878,7 @@ final class ExtensionRuntime: ObservableObject {
                 }
             )
             downloadQueue.append(item)
+            queuedCandidateIDs.insert(candidate.id)
             downloadingCandidateIDs.insert(candidate.id)
         }
         queuedDownloadCount = downloadQueue.count
@@ -669,27 +891,62 @@ final class ExtensionRuntime: ObservableObject {
             guard let self else { return }
             defer {
                 self.queueProcessorTask = nil
+                self.activeDownloadTask = nil
                 self.activeDownloadCandidateID = nil
                 self.activeDownloadProgress = nil
                 self.queuedDownloadCount = 0
+                self.queuedCandidateIDs.removeAll()
                 self.activeOperationStatus = nil
             }
 
             while !self.downloadQueue.isEmpty {
                 let next = self.downloadQueue.removeFirst()
+                self.queuedCandidateIDs.remove(next.candidate.id)
                 self.queuedDownloadCount = self.downloadQueue.count
+
+                if self.isCandidateCancelled(next.candidate.id) {
+                    self.clearCancellationFlag(for: next.candidate.id)
+                    self.downloadingCandidateIDs.remove(next.candidate.id)
+                    next.completion(.failure(CancellationError()))
+                    continue
+                }
+
                 self.activeDownloadCandidateID = next.candidate.id
                 self.activeDownloadProgress = 0.01
 
-                do {
-                    let savedURL = try await self.downloadTrack(
+                let task = Task<URL, Error> {
+                    try await self.downloadTrack(
                         next.candidate,
                         to: next.tracksDirectory,
                         store: self.activeStore,
+                        quality: next.quality,
+                        allowFallback: next.allowFallback,
                         replaceExistingURL: next.replaceExistingURL
                     )
+                }
+                self.activeDownloadTask = task
+
+                do {
+                    let savedURL = try await task.value
+                    self.activeDownloadTask = nil
+                    self.failedDownloadErrors.removeValue(forKey: next.candidate.id)
                     next.completion(.success(savedURL))
+                } catch is CancellationError {
+                    self.activeDownloadTask = nil
+                    self.failedDownloadErrors.removeValue(forKey: next.candidate.id)
+                    next.completion(.failure(CancellationError()))
                 } catch {
+                    self.activeDownloadTask = nil
+                    if !self.isCandidateCancelled(next.candidate.id) {
+                        let info = Self.buildFailureInfo(
+                            for: next.candidate.id,
+                            error: error,
+                            quality: next.quality,
+                            autoFallback: next.allowFallback
+                        )
+                        self.failedDownloadErrors[next.candidate.id] = info
+                    }
+                    // After one fallback pass failure, continue automatically to the next queued item
                     next.completion(.failure(error))
                 }
             }
@@ -700,11 +957,18 @@ final class ExtensionRuntime: ObservableObject {
         _ candidate: RemoteTrackCandidate,
         to tracksDirectory: URL,
         store: ExtensionStore? = nil,
+        quality: DownloadQualityOption? = nil,
+        allowFallback: Bool? = nil,
         replaceExistingURL: URL? = nil
     ) async throws -> URL {
         if let store {
             activeStore = store
         }
+        let resolvedQuality = quality ?? selectedDownloadQuality
+        let resolvedFallback = allowFallback ?? autoFallbackEnabled
+
+        clearDownloadError(for: candidate.id)
+        clearCancellationFlag(for: candidate.id)
         downloadingCandidateIDs.insert(candidate.id)
         activeDownloadCandidateID = candidate.id
         activeDownloadProgress = 0.02
@@ -718,17 +982,25 @@ final class ExtensionRuntime: ObservableObject {
                 activeDownloadProgress = nil
                 activeOperationStatus = nil
             }
+            cancelLock.withLock {
+                if currentBridgeCandidateID == candidate.id {
+                    currentBridgeCandidateID = nil
+                    activeDownloadURLTask = nil
+                }
+            }
         }
 
         appendLog(
             level: "INFO",
             category: "DOWNLOAD",
-            message: "Старт загрузки id=\(candidate.id), ext=\(candidate.extensionID), title=\"\(candidate.title)\", artist=\"\(candidate.artist)\", album=\"\(candidate.album)\", target=\"\(candidate.downloadURL)\", dir=\"\(tracksDirectory.path)\""
+            message: "Старт загрузки id=\(candidate.id), ext=\(candidate.extensionID), quality=\(resolvedQuality.rawValue), allowFallback=\(resolvedFallback), title=\"\(candidate.title)\", artist=\"\(candidate.artist)\", album=\"\(candidate.album)\", target=\"\(candidate.downloadURL)\", dir=\"\(tracksDirectory.path)\""
         )
 
         if !fm.fileExists(atPath: tracksDirectory.path) {
             try fm.createDirectory(at: tracksDirectory, withIntermediateDirectories: true)
         }
+
+        try Task.checkCancellation()
 
         let baseName = sanitizedFileName("\(candidate.artist) - \(candidate.title)")
 
@@ -742,6 +1014,7 @@ final class ExtensionRuntime: ObservableObject {
                 to: tracksDirectory,
                 replaceExistingURL: replaceExistingURL
             )
+            try Task.checkCancellation()
             saved = try await finalizeToALACIfNeeded(
                 savedURL: saved,
                 baseName: baseName,
@@ -778,12 +1051,23 @@ final class ExtensionRuntime: ObservableObject {
         activeDownloadProgress = 0.08
         activeOperationStatus = "Получение метаданных и ссылки (\(ext.displayName))..."
         let pluginResult = try await executePluginDownload(
+            candidateID: candidate.id,
             trackID: rawTrackID,
-            quality: "LOSSLESS",
+            quality: resolvedQuality.rawValue,
+            allowFallback: resolvedFallback,
             outputPath: targetURL.path,
             script: script,
             ext: ext
         )
+
+        if isCandidateCancelled(candidate.id) || Task.isCancelled {
+            try? fm.removeItem(atPath: pluginResult.filePath)
+            throw CancellationError()
+        }
+
+        if let lrc = pluginResult.lyrics, !lrc.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            lyricsAvailableCandidateIDs.insert(candidate.id)
+        }
 
         appendLog(
             level: "INFO",
@@ -1008,15 +1292,15 @@ final class ExtensionRuntime: ObservableObject {
         query: String,
         script: String,
         ext: InstalledExtension
-    ) async throws -> [RemoteTrackCandidate] {
+    ) async throws -> ([RemoteTrackCandidate], Set<String>) {
         try await withCheckedThrowingContinuation { continuation in
             workerQueue.async { [weak self] in
                 guard let self else {
-                    continuation.resume(returning: [])
+                    continuation.resume(returning: ([], []))
                     return
                 }
                 guard let context = JSContext() else {
-                    continuation.resume(returning: [])
+                    continuation.resume(returning: ([], []))
                     return
                 }
 
@@ -1027,7 +1311,7 @@ final class ExtensionRuntime: ObservableObject {
                     self.appendLog(level: "ERROR", category: "JS:\(ext.id)", message: "EXCEPTION: \(msg)")
                 }
 
-                self.installHostBridge(into: context, extensionID: ext.id)
+                self.installHostBridge(into: context, extensionID: ext.id, reportDownloadProgress: false)
                 context.evaluateScript(script)
 
                 if let jsErrorMessage {
@@ -1089,14 +1373,16 @@ final class ExtensionRuntime: ObservableObject {
                     return
                 }
 
-                continuation.resume(returning: [])
+                continuation.resume(returning: ([], []))
             }
         }
     }
 
     private func executePluginDownload(
+        candidateID: String,
         trackID: String,
         quality: String,
+        allowFallback: Bool,
         outputPath: String,
         script: String,
         ext: InstalledExtension
@@ -1107,9 +1393,17 @@ final class ExtensionRuntime: ObservableObject {
                     continuation.resume(throwing: ExtensionError.archiveInvalid("Runtime released."))
                     return
                 }
+                if self.isCandidateCancelled(candidateID) {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
                 guard let context = JSContext() else {
                     continuation.resume(throwing: ExtensionError.archiveInvalid("Не удалось создать JSContext."))
                     return
+                }
+
+                self.cancelLock.withLock {
+                    self.currentBridgeCandidateID = candidateID
                 }
 
                 var jsErrorMessage: String?
@@ -1119,7 +1413,12 @@ final class ExtensionRuntime: ObservableObject {
                     self.appendLog(level: "ERROR", category: "JS:\(ext.id)", message: "EXCEPTION: \(msg)")
                 }
 
-                self.installHostBridge(into: context, extensionID: ext.id, displayName: ext.displayName)
+                self.installHostBridge(
+                    into: context,
+                    extensionID: ext.id,
+                    displayName: ext.displayName,
+                    activeCandidateID: candidateID
+                )
                 context.evaluateScript(script)
 
                 if let jsErrorMessage {
@@ -1139,11 +1438,12 @@ final class ExtensionRuntime: ObservableObject {
                 let escapedQuality = Self.jsonLiteral(quality)
                 let escapedPath = Self.jsonLiteral(outputPath)
                 let settings = Self.buildSettingsJSON(for: ext.id)
+                let fallbackLiteral = allowFallback ? "true" : "false"
 
                 self.appendLog(
                     level: "INFO",
                     category: "JS:\(ext.id)",
-                    message: "initialize(\(settings.redacted)) + CALL download(trackID=\(escapedID), quality=\(escapedQuality), outputPath=\(escapedPath))"
+                    message: "initialize(\(settings.redacted)) + CALL download(trackID=\(escapedID), quality=\(escapedQuality), allowFallback=\(fallbackLiteral), outputPath=\(escapedPath))"
                 )
 
                 let invocation = """
@@ -1158,7 +1458,7 @@ final class ExtensionRuntime: ObservableObject {
                     var res = ext.download(\(escapedID), \(escapedQuality), \(escapedPath), function(p) {
                         log.debug("download progress: " + p + "%");
                         __reportProgress(Number(p || 0));
-                    }, { allowFallback: true });
+                    }, { allowFallback: \(fallbackLiteral) });
                     return JSON.stringify(res || { success: false, error_message: "Пустой ответ от download()." });
                 })();
                 """
@@ -1169,6 +1469,11 @@ final class ExtensionRuntime: ObservableObject {
                     category: "JS:\(ext.id)",
                     message: "download() RAW RESULT: \(self.truncateForLog(raw))"
                 )
+
+                if self.isCandidateCancelled(candidateID) {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
 
                 guard let data = raw.data(using: .utf8),
                       let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -1213,17 +1518,20 @@ final class ExtensionRuntime: ObservableObject {
                         trackNumber: intFrom(meta, "track_number") ?? intFrom(meta, "trackNumber"),
                         totalTracks: intFrom(meta, "total_tracks") ?? intFrom(meta, "totalTracks"),
                         coverURL: strFrom(meta, ["cover_url", "artwork_url", "cover"]),
-                        lyrics: strFrom(meta, ["lyrics", "synced_lyrics", "lrc"]) ?? strFrom(dict, ["lyrics", "synced_lyrics", "lrc"])
+                        lyrics: strFrom(meta, ["lyrics", "synced_lyrics", "lrc"]) ?? strFrom(dict, ["lyrics", "synced_lyrics", "lrc", "lyrics_lrc"])
                     )
                     continuation.resume(returning: result)
                 } else {
                     let errorType = (dict["error_type"] as? String) ?? ""
                     let message = (dict["error_message"] as? String) ?? "Не удалось скачать трек."
-                    if errorType == "verification_required" || message.contains("VERIFY_REQUIRED"),
-                       let authURL = self.cachedPendingAuth(for: ext.id)?.authURL {
+                    if errorType == "cancelled" {
+                        continuation.resume(throwing: CancellationError())
+                    } else if errorType == "verification_required" || message.contains("VERIFY_REQUIRED"),
+                              let authURL = self.cachedPendingAuth(for: ext.id)?.authURL {
                         continuation.resume(throwing: SignedSessionError.verificationRequired(authURL))
                     } else {
-                        continuation.resume(throwing: ExtensionError.fileWriteFailed(message))
+                        let tagged = errorType.isEmpty ? message : "[\(errorType)] \(message)"
+                        continuation.resume(throwing: ExtensionError.fileWriteFailed(tagged))
                     }
                 }
             }
@@ -1234,7 +1542,8 @@ final class ExtensionRuntime: ObservableObject {
         into context: JSContext,
         extensionID: String,
         displayName: String? = nil,
-        reportDownloadProgress: Bool = true
+        reportDownloadProgress: Bool = true,
+        activeCandidateID: String? = nil
     ) {
         let storagePrefix = "losslessplayer.ext.storage.\(extensionID)."
         let bodyLimit = maxBodyLogLength
@@ -1339,10 +1648,14 @@ final class ExtensionRuntime: ObservableObject {
             Thread.sleep(forTimeInterval: Double(max(0, ms)) / 1000.0)
             return true
         }
+        let isCancelledBlock: @convention(block) () -> Bool = { [weak self] in
+            self?.isCandidateCancelled(activeCandidateID) ?? false
+        }
         context.setObject(sha256Block, forKeyedSubscript: "__sha256" as NSString)
         context.setObject(md5Block, forKeyedSubscript: "__md5" as NSString)
         context.setObject(randomHexBlock, forKeyedSubscript: "__randomHex" as NSString)
         context.setObject(sleepBlock, forKeyedSubscript: "__sleep" as NSString)
+        context.setObject(isCancelledBlock, forKeyedSubscript: "__isDownloadCancelled" as NSString)
         context.evaluateScript("""
         var utils = {
             appUserAgent: function() { return "LosslessPlayer/1.0 (iOS)"; },
@@ -1354,8 +1667,8 @@ final class ExtensionRuntime: ObservableObject {
             base64Encode: function(s) { return btoa(String(s || "")); },
             base64Decode: function(s) { return atob(String(s || "")); },
             sleep: function(ms) { return __sleep(Number(ms || 0)); },
-            isDownloadCancelled: function() { return false; },
-            isRequestCancelled: function() { return false; },
+            isDownloadCancelled: function() { return Boolean(__isDownloadCancelled()); },
+            isRequestCancelled: function() { return Boolean(__isDownloadCancelled()); },
             getResolutionRemainingMs: function() { return 90000; }
         };
         """)
@@ -1753,36 +2066,48 @@ final class ExtensionRuntime: ObservableObject {
             return ok
         }
         let fileDownload: @convention(block) (String, String, String?) -> String = { [weak self] urlString, outputPath, headersJSON in
-            if reportDownloadProgress {
-                self?.setDownloadProgress(0.18, status: "Скачивание аудиофайла...")
+            guard let self else {
+                return Self.encodeJSON(["success": false, "error": "Runtime released", "error_type": "cancelled"])
             }
-            self?.appendLog(level: "INFO", category: "FILE:\(extensionID)", message: "DOWNLOAD START \(urlString) -> \(outputPath)\nHeaders: \(headersJSON ?? "{}")")
-            let result = Self.syncDownloadFile(urlString: urlString, outputPath: outputPath, headersJSON: headersJSON)
-            self?.appendLog(level: "INFO", category: "FILE:\(extensionID)", message: "DOWNLOAD END -> \(result)")
             if reportDownloadProgress {
-                self?.setDownloadProgress(0.86, status: "Обработка и расшифровка...")
+                self.setDownloadProgress(0.18, status: "Скачивание аудиофайла...")
+            }
+            self.appendLog(level: "INFO", category: "FILE:\(extensionID)", message: "DOWNLOAD START \(urlString) -> \(outputPath)\nHeaders: \(headersJSON ?? "{}")")
+            let result = self.syncDownloadFile(
+                urlString: urlString,
+                outputPath: outputPath,
+                headersJSON: headersJSON,
+                candidateID: activeCandidateID
+            )
+            self.appendLog(level: "INFO", category: "FILE:\(extensionID)", message: "DOWNLOAD END -> \(result)")
+            if reportDownloadProgress {
+                self.setDownloadProgress(0.86, status: "Обработка и расшифровка...")
             }
             return result
         }
         let fileDownloadSegments: @convention(block) (String, String, String?) -> String = { [weak self] urlsJSON, outputPath, headersJSON in
-            if reportDownloadProgress {
-                self?.setDownloadProgress(0.16, status: "Скачивание сегментов (\(extLabel))...")
+            guard let self else {
+                return Self.encodeJSON(["success": false, "error": "Runtime released", "error_type": "cancelled"])
             }
-            self?.appendLog(level: "INFO", category: "FILE:\(extensionID)", message: "DOWNLOAD SEGMENTS START -> \(outputPath)\nHeaders: \(headersJSON ?? "{}")")
-            let result = Self.syncDownloadSegments(
+            if reportDownloadProgress {
+                self.setDownloadProgress(0.16, status: "Скачивание сегментов (\(extLabel))...")
+            }
+            self.appendLog(level: "INFO", category: "FILE:\(extensionID)", message: "DOWNLOAD SEGMENTS START -> \(outputPath)\nHeaders: \(headersJSON ?? "{}")")
+            let result = self.syncDownloadSegments(
                 urlsJSON: urlsJSON,
                 outputPath: outputPath,
                 headersJSON: headersJSON,
+                candidateID: activeCandidateID,
                 onSegmentProgress: reportDownloadProgress ? { done, total in
                     let frac = Double(done) / Double(max(total, 1))
                     let unified = 0.16 + frac * 0.68
                     let pct = Int((unified * 100).rounded())
-                    self?.setDownloadProgress(unified, status: "Загрузка (\(extLabel)): \(pct)%")
+                    self.setDownloadProgress(unified, status: "Загрузка (\(extLabel)): \(pct)%")
                 } : nil
             )
-            self?.appendLog(level: "INFO", category: "FILE:\(extensionID)", message: "DOWNLOAD SEGMENTS END -> \(result)")
+            self.appendLog(level: "INFO", category: "FILE:\(extensionID)", message: "DOWNLOAD SEGMENTS END -> \(result)")
             if reportDownloadProgress {
-                self?.setDownloadProgress(0.86, status: "Сборка файла...")
+                self.setDownloadProgress(0.86, status: "Сборка файла...")
             }
             return result
         }
@@ -1842,9 +2167,17 @@ final class ExtensionRuntime: ObservableObject {
         """)
     }
 
-    nonisolated private static func syncDownloadFile(urlString: String, outputPath: String, headersJSON: String?) -> String {
+    nonisolated private func syncDownloadFile(
+        urlString: String,
+        outputPath: String,
+        headersJSON: String?,
+        candidateID: String?
+    ) -> String {
+        if isCandidateCancelled(candidateID) {
+            return Self.encodeJSON(["success": false, "error": "cancelled", "error_type": "cancelled"])
+        }
         guard let url = URL(string: urlString), url.scheme == "https" || url.scheme == "http" else {
-            return encodeJSON(["success": false, "error": "Invalid download URL", "error_type": "download_error"])
+            return Self.encodeJSON(["success": false, "error": "Invalid download URL", "error_type": "download_error"])
         }
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 90)
         if let headersJSON,
@@ -1868,13 +2201,22 @@ final class ExtensionRuntime: ObservableObject {
             }
             sem.signal()
         }
+        cancelLock.withLock { activeDownloadURLTask = task }
         task.resume()
         _ = sem.wait(timeout: .now() + 95)
+        cancelLock.withLock {
+            if activeDownloadURLTask === task { activeDownloadURLTask = nil }
+        }
+
+        if isCandidateCancelled(candidateID) {
+            if let downloadedTemp { try? FileManager.default.removeItem(at: downloadedTemp) }
+            return Self.encodeJSON(["success": false, "error": "cancelled", "error_type": "cancelled"])
+        }
 
         guard errMsg == nil, (200...299).contains(status), let downloadedTemp else {
             if let downloadedTemp { try? FileManager.default.removeItem(at: downloadedTemp) }
             let type = (status == 401 || status == 403) ? "expired_stream" : "download_error"
-            return encodeJSON(["success": false, "error": errMsg ?? "HTTP \(status)", "error_type": type, "statusCode": status])
+            return Self.encodeJSON(["success": false, "error": errMsg ?? "HTTP \(status)", "error_type": type, "statusCode": status])
         }
 
         let dest = URL(fileURLWithPath: outputPath)
@@ -1882,23 +2224,24 @@ final class ExtensionRuntime: ObservableObject {
         do {
             try FileManager.default.moveItem(at: downloadedTemp, to: dest)
             let size = (try? FileManager.default.attributesOfItem(atPath: outputPath)[.size] as? Int64) ?? 0
-            return encodeJSON(["success": true, "bytes": size, "statusCode": status])
+            return Self.encodeJSON(["success": true, "bytes": size, "statusCode": status])
         } catch {
             try? FileManager.default.removeItem(at: downloadedTemp)
-            return encodeJSON(["success": false, "error": error.localizedDescription, "error_type": "download_error"])
+            return Self.encodeJSON(["success": false, "error": error.localizedDescription, "error_type": "download_error"])
         }
     }
 
-    nonisolated private static func syncDownloadSegments(
+    nonisolated private func syncDownloadSegments(
         urlsJSON: String,
         outputPath: String,
         headersJSON: String?,
+        candidateID: String?,
         onSegmentProgress: ((Int, Int) -> Void)? = nil
     ) -> String {
         guard let uData = urlsJSON.data(using: .utf8),
               let urlStrings = try? JSONSerialization.jsonObject(with: uData) as? [String],
               !urlStrings.isEmpty else {
-            return encodeJSON(["success": false, "error": "Empty segment list", "error_type": "download_error"])
+            return Self.encodeJSON(["success": false, "error": "Empty segment list", "error_type": "download_error"])
         }
 
         let headers: [String: String] = {
@@ -1914,16 +2257,20 @@ final class ExtensionRuntime: ObservableObject {
         try? FileManager.default.removeItem(at: dest)
         FileManager.default.createFile(atPath: outputPath, contents: nil)
         guard let handle = FileHandle(forWritingAtPath: outputPath) else {
-            return encodeJSON(["success": false, "error": "Cannot open output file", "error_type": "download_error"])
+            return Self.encodeJSON(["success": false, "error": "Cannot open output file", "error_type": "download_error"])
         }
         defer { try? handle.close() }
 
         var totalBytes: Int64 = 0
         let total = urlStrings.count
         for (index, uStr) in urlStrings.enumerated() {
+            if isCandidateCancelled(candidateID) {
+                try? FileManager.default.removeItem(at: dest)
+                return Self.encodeJSON(["success": false, "error": "cancelled", "error_type": "cancelled"])
+            }
             guard let url = URL(string: uStr) else {
                 try? FileManager.default.removeItem(at: dest)
-                return encodeJSON(["success": false, "error": "Invalid segment URL", "error_type": "download_error"])
+                return Self.encodeJSON(["success": false, "error": "Invalid segment URL", "error_type": "download_error"])
             }
             var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
             headers.forEach { req.setValue($0.value, forHTTPHeaderField: $0.key) }
@@ -1933,24 +2280,34 @@ final class ExtensionRuntime: ObservableObject {
             var chunk: Data?
             var errMsg: String?
 
-            URLSession.shared.dataTask(with: req) { data, resp, err in
+            let task = URLSession.shared.dataTask(with: req) { data, resp, err in
                 if let err { errMsg = err.localizedDescription }
                 if let http = resp as? HTTPURLResponse { status = http.statusCode }
                 chunk = data
                 sem.signal()
-            }.resume()
+            }
+            cancelLock.withLock { activeDownloadURLTask = task }
+            task.resume()
             _ = sem.wait(timeout: .now() + 35)
+            cancelLock.withLock {
+                if activeDownloadURLTask === task { activeDownloadURLTask = nil }
+            }
+
+            if isCandidateCancelled(candidateID) {
+                try? FileManager.default.removeItem(at: dest)
+                return Self.encodeJSON(["success": false, "error": "cancelled", "error_type": "cancelled"])
+            }
 
             guard errMsg == nil, (200...299).contains(status), let chunk else {
                 try? FileManager.default.removeItem(at: dest)
                 let type = (status == 401 || status == 403) ? "expired_stream" : "download_error"
-                return encodeJSON(["success": false, "error": errMsg ?? "HTTP \(status)", "error_type": type, "statusCode": status])
+                return Self.encodeJSON(["success": false, "error": errMsg ?? "HTTP \(status)", "error_type": type, "statusCode": status])
             }
             handle.write(chunk)
             totalBytes += Int64(chunk.count)
             onSegmentProgress?(index + 1, total)
         }
-        return encodeJSON(["success": true, "segments": urlStrings.count, "bytes": totalBytes])
+        return Self.encodeJSON(["success": true, "segments": urlStrings.count, "bytes": totalBytes])
     }
 
     nonisolated private static func syncTransformPatternedBlocks(
@@ -2080,8 +2437,11 @@ final class ExtensionRuntime: ObservableObject {
         return encodeJSON(["success": true, "path": outputPath, "bytes": processed])
     }
 
-    nonisolated private static func parseCandidates(from data: Data, extensionID: String) -> [RemoteTrackCandidate] {
-        guard let root = try? JSONSerialization.jsonObject(with: data) else { return [] }
+    nonisolated private static func parseCandidates(
+        from data: Data,
+        extensionID: String
+    ) -> ([RemoteTrackCandidate], Set<String>) {
+        guard let root = try? JSONSerialization.jsonObject(with: data) else { return ([], []) }
 
         let items: [[String: Any]]
         if let array = root as? [[String: Any]] {
@@ -2092,10 +2452,12 @@ final class ExtensionRuntime: ObservableObject {
                     ?? (dict["results"] as? [[String: Any]]) {
             items = nested
         } else {
-            return []
+            return ([], [])
         }
 
-        return items.compactMap { item in
+        var lyricsIDs: Set<String> = []
+
+        let candidates: [RemoteTrackCandidate] = items.compactMap { item in
             if let itemType = (item["item_type"] as? String)?.lowercased(),
                !itemType.isEmpty, itemType != "track" {
                 return nil
@@ -2152,6 +2514,21 @@ final class ExtensionRuntime: ObservableObject {
                 return nil
             }()
 
+            let hasLyricsFlag: Bool = {
+                if (item["has_lyrics"] as? Bool) == true { return true }
+                if (item["lyrics_available"] as? Bool) == true { return true }
+                if (item["synced_lyrics_available"] as? Bool) == true { return true }
+                for key in ["lyrics", "synced_lyrics", "lrc", "lyrics_lrc"] {
+                    if let s = item[key] as? String, !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        return true
+                    }
+                }
+                return false
+            }()
+            if hasLyricsFlag {
+                lyricsIDs.insert(id)
+            }
+
             return RemoteTrackCandidate(
                 id: id,
                 extensionID: extensionID,
@@ -2168,6 +2545,8 @@ final class ExtensionRuntime: ObservableObject {
                 previewURL: previewURL
             )
         }
+
+        return (candidates, lyricsIDs)
     }
 
     private func resolvedFileExtension(
