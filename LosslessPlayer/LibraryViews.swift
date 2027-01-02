@@ -4,6 +4,22 @@ import AVFoundation
 import ExternalAccessory
 import CoreBluetooth
 
+private enum TrackSortField: String, CaseIterable, Identifiable {
+    case addedAt
+    case artist
+    case title
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .addedAt: return "По времени добавления"
+        case .artist: return "По исполнителю"
+        case .title: return "По названию"
+        }
+    }
+}
+
 struct LibrarySheet: View {
     @ObservedObject var library: TrackLibraryStore
     @ObservedObject var audio: AudioEngineManager
@@ -14,6 +30,34 @@ struct LibrarySheet: View {
     @State private var trackForPlaylist: TrackItem?
     @State private var showCreatePlaylistAlert = false
     @State private var newPlaylistName = ""
+
+    @AppStorage("library_sort_field") private var sortFieldRaw: String = TrackSortField.title.rawValue
+    @AppStorage("library_sort_ascending") private var sortAscending: Bool = true
+
+    private var sortField: TrackSortField {
+        TrackSortField(rawValue: sortFieldRaw) ?? .title
+    }
+
+    private var sortedTracks: [TrackItem] {
+        library.tracks.sorted { lhs, rhs in
+            let result: ComparisonResult
+            switch sortField {
+            case .addedAt:
+                if lhs.addedAt == rhs.addedAt {
+                    result = lhs.title.localizedCaseInsensitiveCompare(rhs.title)
+                } else {
+                    result = lhs.addedAt < rhs.addedAt ? .orderedAscending : .orderedDescending
+                }
+            case .artist:
+                let cmp = lhs.artist.localizedCaseInsensitiveCompare(rhs.artist)
+                result = cmp == .orderedSame ? lhs.title.localizedCaseInsensitiveCompare(rhs.title) : cmp
+            case .title:
+                let cmp = lhs.title.localizedCaseInsensitiveCompare(rhs.title)
+                result = cmp == .orderedSame ? lhs.artist.localizedCaseInsensitiveCompare(rhs.artist) : cmp
+            }
+            return sortAscending ? (result == .orderedAscending) : (result == .orderedDescending)
+        }
+    }
 
     var body: some View {
         NavigationStack {
@@ -59,6 +103,8 @@ struct LibrarySheet: View {
                     Button("Закрыть") { dismiss() }
                 }
                 ToolbarItemGroup(placement: .primaryAction) {
+                    sortMenu
+
                     Button {
                         Task {
                             await library.rescanSandbox(silent: false)
@@ -97,6 +143,54 @@ struct LibrarySheet: View {
         .presentationDragIndicator(.visible)
     }
 
+    private var sortMenu: some View {
+        Menu {
+            ForEach(TrackSortField.allCases) { field in
+                Section(field.label) {
+                    Button {
+                        sortFieldRaw = field.rawValue
+                        sortAscending = true
+                    } label: {
+                        if sortField == field && sortAscending {
+                            Label(ascendingTitle(for: field), systemImage: "checkmark")
+                        } else {
+                            Label(ascendingTitle(for: field), systemImage: "arrow.up")
+                        }
+                    }
+
+                    Button {
+                        sortFieldRaw = field.rawValue
+                        sortAscending = false
+                    } label: {
+                        if sortField == field && !sortAscending {
+                            Label(descendingTitle(for: field), systemImage: "checkmark")
+                        } else {
+                            Label(descendingTitle(for: field), systemImage: "arrow.down")
+                        }
+                    }
+                }
+            }
+        } label: {
+            Label("Сортировка", systemImage: "arrow.up.arrow.down")
+        }
+    }
+
+    private func ascendingTitle(for field: TrackSortField) -> String {
+        switch field {
+        case .addedAt: return "Сначала старые"
+        case .artist: return "От А до Я"
+        case .title: return "От А до Я"
+        }
+    }
+
+    private func descendingTitle(for field: TrackSortField) -> String {
+        switch field {
+        case .addedAt: return "Сначала новые"
+        case .artist: return "От Я до А"
+        case .title: return "От Я до А"
+        }
+    }
+
     private var sectionBar: some View {
         ScrollViewReader { proxy in
             ScrollView(.horizontal, showsIndicators: false) {
@@ -132,19 +226,20 @@ struct LibrarySheet: View {
     }
 
     private var tracksPage: some View {
-        Group {
-            if library.tracks.isEmpty {
+        let items = sortedTracks
+        return Group {
+            if items.isEmpty {
                 emptyTracksView
             } else {
                 List {
-                    ForEach(library.tracks) { track in
+                    ForEach(items) { track in
                         TrackRowView(
                             track: track,
                             fileURL: library.fileURL(for: track),
                             isCurrent: audio.currentTrack?.id == track.id,
                             isFavorite: library.isFavorite(track),
                             onPlay: {
-                                audio.playTrack(track, in: library.tracks, contextTitle: "Все треки")
+                                audio.playTrack(track, in: items, contextTitle: "Все треки")
                                 dismiss()
                             },
                             onPlayNext: {
@@ -156,7 +251,7 @@ struct LibrarySheet: View {
                             },
                             onDelete: {
                                 library.deleteTrack(track)
-                                audio.syncQueue(with: library.tracks)
+                                audio.syncQueue(with: sortedTracks)
                             }
                         )
                     }
