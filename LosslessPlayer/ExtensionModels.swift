@@ -76,6 +76,43 @@ struct InstalledExtension: Identifiable, Codable, Equatable, Hashable {
     var manifestFileName: String?
 }
 
+struct RemoteTrackSource: Identifiable, Codable, Equatable, Hashable {
+    let id: String
+    let extensionID: String
+    let downloadURL: String
+    let qualityBadge: String
+    let fileExtension: String
+    let headers: [String: String]?
+    let artworkURL: String?
+    let releaseDate: String?
+    let previewURL: String?
+    let hasLyrics: Bool
+
+    init(
+        id: String,
+        extensionID: String,
+        downloadURL: String,
+        qualityBadge: String,
+        fileExtension: String = "m4a",
+        headers: [String: String]? = nil,
+        artworkURL: String? = nil,
+        releaseDate: String? = nil,
+        previewURL: String? = nil,
+        hasLyrics: Bool = false
+    ) {
+        self.id = id
+        self.extensionID = extensionID
+        self.downloadURL = downloadURL
+        self.qualityBadge = qualityBadge
+        self.fileExtension = fileExtension
+        self.headers = headers
+        self.artworkURL = artworkURL
+        self.releaseDate = releaseDate
+        self.previewURL = previewURL
+        self.hasLyrics = hasLyrics
+    }
+}
+
 struct RemoteTrackCandidate: Identifiable, Codable, Equatable, Hashable {
     let id: String
     let extensionID: String
@@ -90,6 +127,7 @@ struct RemoteTrackCandidate: Identifiable, Codable, Equatable, Hashable {
     let artworkURL: String?
     let releaseDate: String?
     let previewURL: String?
+    let sources: [RemoteTrackSource]
 
     init(
         id: String,
@@ -104,7 +142,8 @@ struct RemoteTrackCandidate: Identifiable, Codable, Equatable, Hashable {
         headers: [String: String]?,
         artworkURL: String?,
         releaseDate: String? = nil,
-        previewURL: String? = nil
+        previewURL: String? = nil,
+        sources: [RemoteTrackSource] = []
     ) {
         self.id = id
         self.extensionID = extensionID
@@ -119,6 +158,58 @@ struct RemoteTrackCandidate: Identifiable, Codable, Equatable, Hashable {
         self.artworkURL = artworkURL
         self.releaseDate = releaseDate
         self.previewURL = previewURL
+        if sources.isEmpty {
+            self.sources = [
+                RemoteTrackSource(
+                    id: id,
+                    extensionID: extensionID,
+                    downloadURL: downloadURL,
+                    qualityBadge: qualityBadge,
+                    fileExtension: fileExtension,
+                    headers: headers,
+                    artworkURL: artworkURL,
+                    releaseDate: releaseDate,
+                    previewURL: previewURL,
+                    hasLyrics: false
+                )
+            ]
+        } else {
+            self.sources = sources
+        }
+    }
+
+    var allSources: [RemoteTrackSource] {
+        if !sources.isEmpty {
+            return sources
+        }
+        return [
+            RemoteTrackSource(
+                id: id,
+                extensionID: extensionID,
+                downloadURL: downloadURL,
+                qualityBadge: qualityBadge,
+                fileExtension: fileExtension,
+                headers: headers,
+                artworkURL: artworkURL,
+                releaseDate: releaseDate,
+                previewURL: previewURL,
+                hasLyrics: false
+            )
+        ]
+    }
+
+    var effectivePreviewURL: String? {
+        if let previewURL, !previewURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return previewURL
+        }
+        return allSources.first(where: {
+            guard let url = $0.previewURL?.trimmingCharacters(in: .whitespacesAndNewlines) else { return false }
+            return !url.isEmpty
+        })?.previewURL
+    }
+
+    func source(for extensionID: String) -> RemoteTrackSource? {
+        allSources.first { $0.extensionID == extensionID }
     }
 }
 
