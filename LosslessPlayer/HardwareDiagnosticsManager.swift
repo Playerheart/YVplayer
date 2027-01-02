@@ -8,8 +8,18 @@ final class HardwareDiagnosticsManager: NSObject, ObservableObject, CBCentralMan
     @Published var isScanningBLE = false
     @Published var bleDevices: [BLEDeviceRecord] = []
     @Published var eaAccessories: [EAAccessory] = []
+    @Published var hideUnnamedBLEDevices = false {
+        didSet {
+            flushPendingBLEDevices()
+        }
+    }
 
     private var centralManager: CBCentralManager?
+    private var pendingBLEDevices: [UUID: BLEDeviceRecord] = [:]
+    private var flushTimer: Timer?
+    private var scanTimeoutWorkItem: DispatchWorkItem?
+    private let flushInterval: TimeInterval = 0.5
+    private let scanTimeoutSeconds: TimeInterval = 30.0
 
     override init() {
         super.init()
@@ -32,7 +42,7 @@ final class HardwareDiagnosticsManager: NSObject, ObservableObject, CBCentralMan
     deinit {
         NotificationCenter.default.removeObserver(self)
         EAAccessoryManager.shared().unregisterForLocalNotifications()
-        centralManager?.stopScan()
+        stopBLEScan()
     }
 
     func startBLEScan() {
@@ -44,17 +54,22 @@ final class HardwareDiagnosticsManager: NSObject, ObservableObject, CBCentralMan
             bluetoothStateText = stateDescription(centralManager?.state ?? .unknown)
             return
         }
+        stopScanTimers()
+        pendingBLEDevices.removeAll()
         bleDevices.removeAll()
         cm.scanForPeripherals(
             withServices: nil,
             options: [CBCentralManagerScanOptionAllowDuplicatesKey: true]
         )
         isScanningBLE = true
+        scheduleScanTimers()
     }
 
     func stopBLEScan() {
+        stopScanTimers()
         centralManager?.stopScan()
         isScanningBLE = false
+        flushPendingBLEDevices()
     }
 
     func refreshExternalAccessories() {
@@ -67,11 +82,38 @@ final class HardwareDiagnosticsManager: NSObject, ObservableObject, CBCentralMan
         }
     }
 
+    private func scheduleScanTimers() {
+        flushTimer = Timer.scheduledTimer(withTimeInterval: flushInterval, repeats: true) { [weak self] _ in
+            self?.flushPendingBLEDevices()
+        }
+
+        let workItem = DispatchWorkItem { [weak self] in
+            self?.stopBLEScan()
+        }
+        scanTimeoutWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + scanTimeoutSeconds, execute: workItem)
+    }
+
+    private func stopScanTimers() {
+        flushTimer?.invalidate()
+        flushTimer = nil
+        scanTimeoutWorkItem?.cancel()
+        scanTimeoutWorkItem = nil
+    }
+
+    private func flushPendingBLEDevices() {
+        let filtered = pendingBLEDevices.values.filter { record in
+            !hideUnnamedBLEDevices || record.name != "Без имени"
+        }
+        bleDevices = filtered.sorted { $0.rssi > $1.rssi }
+    }
+
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
         bluetoothStateText = stateDescription(central.state)
         if central.state == .poweredOn {
             startBLEScan()
         } else {
+            stopScanTimers()
             isScanningBLE = false
         }
     }
@@ -95,7 +137,7 @@ final class HardwareDiagnosticsManager: NSObject, ObservableObject, CBCentralMan
         }
         let connectable = (advertisementData[CBAdvertisementDataIsConnectable] as? NSNumber)?.boolValue ?? false
 
-        let record = BLEDeviceRecord(
+        pendingBLEDevices[peripheral.identifier] = BLEDeviceRecord(
             id: peripheral.identifier,
             name: localName,
             rssi: RSSI.intValue,
@@ -104,13 +146,6 @@ final class HardwareDiagnosticsManager: NSObject, ObservableObject, CBCentralMan
             isConnectable: connectable,
             lastSeen: Date()
         )
-
-        if let idx = bleDevices.firstIndex(where: { $0.id == peripheral.identifier }) {
-            bleDevices[idx] = record
-        } else {
-            bleDevices.append(record)
-        }
-        bleDevices.sort { $0.rssi > $1.rssi }
     }
 
     private func stateDescription(_ state: CBManagerState) -> String {
