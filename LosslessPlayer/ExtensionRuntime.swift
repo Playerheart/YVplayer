@@ -78,7 +78,7 @@ private struct PluginDownloadResult {
     let trackNumber: Int?
     let totalTracks: Int?
     let coverURL: String?
-    let lyrics: String?
+    var lyrics: String?
 }
 
 @MainActor
@@ -88,6 +88,7 @@ final class ExtensionRuntime: ObservableObject {
         let candidate: RemoteTrackCandidate
         let tracksDirectory: URL
         let quality: DownloadQualityOption
+        let preferredExtensionID: String?
         let allowFallback: Bool
         let replaceExistingURL: URL?
         let completion: (Result<URL, Error>) -> Void
@@ -111,7 +112,6 @@ final class ExtensionRuntime: ObservableObject {
     @Published private(set) var isPreviewPlaying = false
     @Published private(set) var previewError: String?
 
-    // Quality selection & error tracking
     @Published var selectedDownloadQuality: DownloadQualityOption {
         didSet {
             UserDefaults.standard.set(selectedDownloadQuality.rawValue, forKey: Self.qualityPreferenceKey)
@@ -211,7 +211,6 @@ final class ExtensionRuntime: ObservableObject {
     }
 
     func cancelDownload(for candidateID: String) {
-        // 1. Remove from queue if waiting
         let beforeCount = downloadQueue.count
         downloadQueue.removeAll { item in
             if item.candidate.id == candidateID {
@@ -227,7 +226,6 @@ final class ExtensionRuntime: ObservableObject {
             appendLog(level: "INFO", category: "DOWNLOAD", message: "Отменено из очереди: id=\(candidateID)")
         }
 
-        // 2. Cancel if currently active
         if activeDownloadCandidateID == candidateID {
             cancelLock.withLock {
                 cancelledCandidateIDs.insert(candidateID)
@@ -315,7 +313,7 @@ final class ExtensionRuntime: ObservableObject {
         )
     }
 
-    // MARK: - Preview (Direct Streaming via preview_url)
+    // MARK: - Preview (Direct Streaming via effectivePreviewURL)
 
     func togglePreview(for candidate: RemoteTrackCandidate, store: ExtensionStore) {
         activeStore = store
@@ -328,7 +326,7 @@ final class ExtensionRuntime: ObservableObject {
 
         stopPreview()
 
-        guard let raw = candidate.previewURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+        guard let raw = candidate.effectivePreviewURL?.trimmingCharacters(in: .whitespacesAndNewlines),
               !raw.isEmpty,
               let streamURL = URL(string: raw),
               streamURL.scheme == "https" || streamURL.scheme == "http" else {
@@ -787,7 +785,7 @@ final class ExtensionRuntime: ObservableObject {
         return "\(prefix)\n... [truncated, total \(text.count) chars]"
     }
 
-    // MARK: - Search & Download
+    // MARK: - Search & Merge
 
     func search(
         query: String,
@@ -810,7 +808,8 @@ final class ExtensionRuntime: ObservableObject {
 
         appendLog(level: "INFO", category: "SEARCH", message: "Старт поиска query=\"\(trimmed)\", плагинов: \(extensions.map(\.id).joined(separator: ", "))")
 
-        var allResults: [RemoteTrackCandidate] = []
+        var rawResults: [RemoteTrackCandidate] = []
+        var rawLyricsIDs: Set<String> = []
         var failedCount = 0
 
         for ext in extensions {
@@ -825,11 +824,9 @@ final class ExtensionRuntime: ObservableObject {
 
             do {
                 let (items, lyricsIDs) = try await executeSearch(query: trimmed, script: script, ext: ext)
-                if !lyricsIDs.isEmpty {
-                    lyricsAvailableCandidateIDs.formUnion(lyricsIDs)
-                }
+                rawLyricsIDs.formUnion(lyricsIDs)
                 appendLog(level: "INFO", category: ext.id, message: "Поиск завершён, получено кандидатов: \(items.count), с текстом: \(lyricsIDs.count)")
-                allResults.append(contentsOf: items)
+                rawResults.append(contentsOf: items)
             } catch {
                 failedCount += 1
                 lastStatus = "Ошибка \(ext.displayName): \(error.localizedDescription)"
@@ -837,20 +834,151 @@ final class ExtensionRuntime: ObservableObject {
             }
         }
 
-        if allResults.isEmpty && failedCount > 0 && lastStatus == nil {
-            lastStatus = "Плагины не вернули результатов (ошибок: \(failedCount))."
-        } else if !allResults.isEmpty {
-            lastStatus = "Найдено треков: \(allResults.count)."
+        let (merged, mergedLyricsIDs) = Self.mergeCandidates(rawResults, lyricsIDs: rawLyricsIDs)
+        if !mergedLyricsIDs.isEmpty {
+            lyricsAvailableCandidateIDs.formUnion(mergedLyricsIDs)
         }
 
-        return allResults
+        if merged.isEmpty && failedCount > 0 && lastStatus == nil {
+            lastStatus = "Плагины не вернули результатов (ошибок: \(failedCount))."
+        } else if !merged.isEmpty {
+            lastStatus = "Найдено треков: \(merged.count) (из \(rawResults.count) записей)."
+        }
+
+        appendLog(level: "INFO", category: "SEARCH", message: "Объединено: \(rawResults.count) -> \(merged.count) уникальных треков")
+        return merged
     }
+
+    nonisolated private static func normalizeMergeKey(artist: String, title: String) -> String {
+        func clean(_ value: String) -> String {
+            value
+                .lowercased()
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .components(separatedBy: .whitespacesAndNewlines)
+                .filter { !$0.isEmpty }
+                .joined(separator: " ")
+        }
+        return "\(clean(artist))||\(clean(title))"
+    }
+
+    nonisolated private static func mergeCandidates(
+        _ raw: [RemoteTrackCandidate],
+        lyricsIDs: Set<String>
+    ) -> ([RemoteTrackCandidate], Set<String>) {
+        var order: [String] = []
+        var groups: [String: [RemoteTrackCandidate]] = [:]
+
+        for item in raw {
+            let key = normalizeMergeKey(artist: item.artist, title: item.title)
+            if groups[key] == nil {
+                order.append(key)
+            }
+            groups[key, default: []].append(item)
+        }
+
+        var mergedList: [RemoteTrackCandidate] = []
+        var outLyricsIDs: Set<String> = []
+
+        for key in order {
+            guard let items = groups[key], let primary = items.first else { continue }
+
+            var sourcesByExt: [String: RemoteTrackSource] = [:]
+            var sourceOrder: [String] = []
+            var bestPreview: String?
+            var bestArtwork: String?
+            var bestReleaseDate: String?
+            var bestAlbum = primary.album
+            var bestDuration = primary.duration
+            var anyHasLyrics = false
+
+            for item in items {
+                let itemHasLyrics = lyricsIDs.contains(item.id)
+                if itemHasLyrics { anyHasLyrics = true }
+
+                let itemPreview = item.effectivePreviewURL?.trimmingCharacters(in: .whitespacesAndNewlines)
+                if bestPreview == nil, let p = itemPreview, !p.isEmpty {
+                    bestPreview = p
+                }
+                if bestArtwork == nil, let a = item.artworkURL, !a.isEmpty {
+                    bestArtwork = a
+                }
+                if bestReleaseDate == nil, let d = item.releaseDate, !d.isEmpty {
+                    bestReleaseDate = d
+                }
+                if bestAlbum.isEmpty, !item.album.isEmpty {
+                    bestAlbum = item.album
+                }
+                if bestDuration <= 0, item.duration > 0 {
+                    bestDuration = item.duration
+                }
+
+                let src = RemoteTrackSource(
+                    id: item.id,
+                    extensionID: item.extensionID,
+                    downloadURL: item.downloadURL,
+                    qualityBadge: item.qualityBadge,
+                    fileExtension: item.fileExtension,
+                    headers: item.headers,
+                    artworkURL: item.artworkURL,
+                    releaseDate: item.releaseDate,
+                    previewURL: (itemPreview?.isEmpty == false) ? itemPreview : nil,
+                    hasLyrics: itemHasLyrics
+                )
+                if sourcesByExt[item.extensionID] == nil {
+                    sourceOrder.append(item.extensionID)
+                    sourcesByExt[item.extensionID] = src
+                } else if let existing = sourcesByExt[item.extensionID] {
+                    let mergedSrc = RemoteTrackSource(
+                        id: existing.id,
+                        extensionID: existing.extensionID,
+                        downloadURL: existing.downloadURL,
+                        qualityBadge: existing.qualityBadge,
+                        fileExtension: existing.fileExtension,
+                        headers: existing.headers ?? src.headers,
+                        artworkURL: existing.artworkURL ?? src.artworkURL,
+                        releaseDate: existing.releaseDate ?? src.releaseDate,
+                        previewURL: existing.previewURL ?? src.previewURL,
+                        hasLyrics: existing.hasLyrics || src.hasLyrics
+                    )
+                    sourcesByExt[item.extensionID] = mergedSrc
+                }
+            }
+
+            let orderedSources = sourceOrder.compactMap { sourcesByExt[$0] }
+            let mergedCandidate = RemoteTrackCandidate(
+                id: primary.id,
+                extensionID: primary.extensionID,
+                title: primary.title,
+                artist: primary.artist,
+                album: bestAlbum,
+                duration: bestDuration,
+                qualityBadge: primary.qualityBadge,
+                fileExtension: primary.fileExtension,
+                downloadURL: primary.downloadURL,
+                headers: primary.headers,
+                artworkURL: bestArtwork ?? primary.artworkURL,
+                releaseDate: bestReleaseDate ?? primary.releaseDate,
+                previewURL: bestPreview ?? primary.previewURL,
+                sources: orderedSources
+            )
+
+            if anyHasLyrics {
+                outLyricsIDs.insert(mergedCandidate.id)
+            }
+            mergedList.append(mergedCandidate)
+        }
+
+        return (mergedList, outLyricsIDs)
+    }
+
+    // MARK: - Download Queue & Cross-Plugin Fallback
 
     func enqueueDownloads(
         _ candidates: [RemoteTrackCandidate],
         to tracksDirectory: URL,
         store: ExtensionStore,
         quality: DownloadQualityOption? = nil,
+        preferredExtensionID: String? = nil,
         allowFallback: Bool? = nil,
         replaceExistingURL: URL? = nil,
         onTrackFinished: (@MainActor (Result<URL, Error>) -> Void)? = nil
@@ -869,6 +997,7 @@ final class ExtensionRuntime: ObservableObject {
                 candidate: candidate,
                 tracksDirectory: tracksDirectory,
                 quality: resolvedQuality,
+                preferredExtensionID: preferredExtensionID,
                 allowFallback: resolvedFallback,
                 replaceExistingURL: replaceURL,
                 completion: { result in
@@ -920,6 +1049,7 @@ final class ExtensionRuntime: ObservableObject {
                         to: next.tracksDirectory,
                         store: self.activeStore,
                         quality: next.quality,
+                        preferredExtensionID: next.preferredExtensionID,
                         allowFallback: next.allowFallback,
                         replaceExistingURL: next.replaceExistingURL
                     )
@@ -946,11 +1076,29 @@ final class ExtensionRuntime: ObservableObject {
                         )
                         self.failedDownloadErrors[next.candidate.id] = info
                     }
-                    // After one fallback pass failure, continue automatically to the next queued item
                     next.completion(.failure(error))
                 }
             }
         }
+    }
+
+    private func orderedSources(
+        for candidate: RemoteTrackCandidate,
+        preferredExtensionID: String?,
+        allowFallback: Bool
+    ) -> [RemoteTrackSource] {
+        let all = candidate.allSources
+        guard let preferredExtensionID, !preferredExtensionID.isEmpty else {
+            return allowFallback ? all : Array(all.prefix(1))
+        }
+        if let preferred = all.first(where: { $0.extensionID == preferredExtensionID }) {
+            if !allowFallback {
+                return [preferred]
+            }
+            let rest = all.filter { $0.extensionID != preferredExtensionID }
+            return [preferred] + rest
+        }
+        return allowFallback ? all : Array(all.prefix(1))
     }
 
     func downloadTrack(
@@ -958,6 +1106,7 @@ final class ExtensionRuntime: ObservableObject {
         to tracksDirectory: URL,
         store: ExtensionStore? = nil,
         quality: DownloadQualityOption? = nil,
+        preferredExtensionID: String? = nil,
         allowFallback: Bool? = nil,
         replaceExistingURL: URL? = nil
     ) async throws -> URL {
@@ -966,6 +1115,7 @@ final class ExtensionRuntime: ObservableObject {
         }
         let resolvedQuality = quality ?? selectedDownloadQuality
         let resolvedFallback = allowFallback ?? autoFallbackEnabled
+        let resolvedStore = store ?? activeStore
 
         clearDownloadError(for: candidate.id)
         clearCancellationFlag(for: candidate.id)
@@ -990,10 +1140,16 @@ final class ExtensionRuntime: ObservableObject {
             }
         }
 
+        let sourcesToTry = orderedSources(
+            for: candidate,
+            preferredExtensionID: preferredExtensionID,
+            allowFallback: resolvedFallback
+        )
+
         appendLog(
             level: "INFO",
             category: "DOWNLOAD",
-            message: "Старт загрузки id=\(candidate.id), ext=\(candidate.extensionID), quality=\(resolvedQuality.rawValue), allowFallback=\(resolvedFallback), title=\"\(candidate.title)\", artist=\"\(candidate.artist)\", album=\"\(candidate.album)\", target=\"\(candidate.downloadURL)\", dir=\"\(tracksDirectory.path)\""
+            message: "Старт загрузки id=\(candidate.id), title=\"\(candidate.title)\", artist=\"\(candidate.artist)\", quality=\(resolvedQuality.rawValue), allowFallback=\(resolvedFallback), источники=[\(sourcesToTry.map(\.extensionID).joined(separator: ", "))]"
         )
 
         if !fm.fileExists(atPath: tracksDirectory.path) {
@@ -1003,92 +1159,273 @@ final class ExtensionRuntime: ObservableObject {
         try Task.checkCancellation()
 
         let baseName = sanitizedFileName("\(candidate.artist) - \(candidate.title)")
+        var lastError: Error?
 
-        if let directURL = URL(string: candidate.downloadURL),
-           directURL.scheme == "https" || directURL.scheme == "http" {
-            activeOperationStatus = "Скачивание «\(candidate.title)»..."
-            activeDownloadProgress = 0.15
-            var saved = try await downloadDirectHTTP(
-                url: directURL,
-                candidate: candidate,
-                to: tracksDirectory,
-                replaceExistingURL: replaceExistingURL
-            )
-            try Task.checkCancellation()
-            saved = try await finalizeToALACIfNeeded(
-                savedURL: saved,
-                baseName: baseName,
-                tracksDirectory: tracksDirectory,
-                replaceExistingURL: replaceExistingURL,
-                candidate: candidate,
-                pluginResult: nil
-            )
-            activeDownloadProgress = 1.0
-            lastStatus = "Сохранено: \(saved.lastPathComponent)"
-            appendLog(level: "INFO", category: "DOWNLOAD", message: "Прямое сохранение завершено: \(saved.path)")
-            return saved
+        for (index, source) in sourcesToTry.enumerated() {
+            if isCandidateCancelled(candidate.id) || Task.isCancelled {
+                throw CancellationError()
+            }
+
+            if index > 0 {
+                appendLog(level: "WARN", category: "DOWNLOAD", message: "Автоперебор плагинов: переход на \(source.extensionID)")
+                activeOperationStatus = "Переключение на \(source.extensionID)..."
+                activeDownloadProgress = 0.05
+            }
+
+            do {
+                let sourceCandidate = RemoteTrackCandidate(
+                    id: source.id,
+                    extensionID: source.extensionID,
+                    title: candidate.title,
+                    artist: candidate.artist,
+                    album: candidate.album,
+                    duration: candidate.duration,
+                    qualityBadge: source.qualityBadge,
+                    fileExtension: source.fileExtension,
+                    downloadURL: source.downloadURL,
+                    headers: source.headers,
+                    artworkURL: source.artworkURL ?? candidate.artworkURL,
+                    releaseDate: source.releaseDate ?? candidate.releaseDate,
+                    previewURL: source.previewURL ?? candidate.effectivePreviewURL,
+                    sources: candidate.allSources
+                )
+
+                var pluginResult: PluginDownloadResult?
+                var savedURL: URL
+
+                if let directURL = URL(string: source.downloadURL),
+                   directURL.scheme == "https" || directURL.scheme == "http" {
+                    activeOperationStatus = "Скачивание «\(candidate.title)»..."
+                    activeDownloadProgress = 0.15
+                    savedURL = try await downloadDirectHTTP(
+                        url: directURL,
+                        candidate: sourceCandidate,
+                        to: tracksDirectory,
+                        replaceExistingURL: replaceExistingURL
+                    )
+                } else {
+                    let ext = resolvedStore?.installedExtension(id: source.extensionID)
+                        ?? lastSearchExtensions[source.extensionID]
+                    guard let ext, let script = resolvedStore?.readEntryScript(for: ext), !script.isEmpty else {
+                        throw ExtensionError.archiveInvalid("Скрипт плагина «\(source.extensionID)» недоступен.")
+                    }
+
+                    ensureSignedSessionConfigured(for: ext, store: resolvedStore)
+
+                    let targetURL: URL
+                    if let replaceExistingURL {
+                        targetURL = replaceExistingURL.deletingPathExtension().appendingPathExtension("m4a")
+                    } else {
+                        targetURL = uniqueDestinationURL(in: tracksDirectory, baseName: baseName, fileExtension: "m4a")
+                    }
+
+                    let rawTrackID = source.downloadURL.isEmpty ? source.id : source.downloadURL
+                    activeDownloadProgress = 0.08
+                    activeOperationStatus = "Получение ссылки (\(ext.displayName))..."
+                    let result = try await executePluginDownload(
+                        candidateID: candidate.id,
+                        trackID: rawTrackID,
+                        quality: resolvedQuality.rawValue,
+                        allowFallback: resolvedFallback,
+                        outputPath: targetURL.path,
+                        script: script,
+                        ext: ext
+                    )
+                    pluginResult = result
+                    savedURL = URL(fileURLWithPath: result.filePath)
+                }
+
+                if isCandidateCancelled(candidate.id) || Task.isCancelled {
+                    try? fm.removeItem(at: savedURL)
+                    throw CancellationError()
+                }
+
+                // Separate single-pass lyrics harvesting across plugins if missing
+                let existingLyrics = pluginResult?.lyrics?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if existingLyrics.isEmpty, let resolvedStore {
+                    if let harvestedLyrics = await fetchLyricsPass(
+                        for: candidate,
+                        skipExtensionID: source.extensionID,
+                        store: resolvedStore
+                    ), !harvestedLyrics.isEmpty {
+                        if var pr = pluginResult {
+                            pr.lyrics = harvestedLyrics
+                            pluginResult = pr
+                        } else {
+                            pluginResult = PluginDownloadResult(
+                                filePath: savedURL.path,
+                                actualContainer: nil,
+                                audioCodec: nil,
+                                bitDepth: nil,
+                                sampleRate: nil,
+                                title: candidate.title,
+                                artist: candidate.artist,
+                                album: candidate.album,
+                                releaseDate: candidate.releaseDate,
+                                genre: nil,
+                                trackNumber: nil,
+                                totalTracks: nil,
+                                coverURL: candidate.artworkURL,
+                                lyrics: harvestedLyrics
+                            )
+                        }
+                        lyricsAvailableCandidateIDs.insert(candidate.id)
+                    }
+                } else if !existingLyrics.isEmpty {
+                    lyricsAvailableCandidateIDs.insert(candidate.id)
+                }
+
+                savedURL = try await finalizeToALACIfNeeded(
+                    savedURL: savedURL,
+                    baseName: baseName,
+                    tracksDirectory: tracksDirectory,
+                    replaceExistingURL: replaceExistingURL,
+                    candidate: sourceCandidate,
+                    pluginResult: pluginResult
+                )
+
+                activeDownloadProgress = 1.0
+                lastStatus = "Сохранено: \(savedURL.lastPathComponent)"
+                appendLog(level: "INFO", category: "DOWNLOAD", message: "Успешно скачано через \(source.extensionID): \(savedURL.path)")
+                return savedURL
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                lastError = error
+                appendLog(level: "ERROR", category: "DOWNLOAD", message: "Сбой источника \(source.extensionID): \(error.localizedDescription)")
+                if case SignedSessionError.verificationRequired = error, !resolvedFallback {
+                    throw error
+                }
+            }
         }
 
-        let resolvedStore = store ?? activeStore
-        let ext = resolvedStore?.installedExtension(id: candidate.extensionID)
-            ?? lastSearchExtensions[candidate.extensionID]
-        guard let ext, let script = resolvedStore?.readEntryScript(for: ext), !script.isEmpty else {
-            let message = "Скрипт плагина «\(candidate.extensionID)» недоступен."
-            appendLog(level: "ERROR", category: "DOWNLOAD", message: message)
-            throw ExtensionError.archiveInvalid(message)
+        throw lastError ?? ExtensionError.fileWriteFailed("Не удалось скачать трек ни с одного из доступных источников.")
+    }
+
+    // MARK: - Separate Single-Pass Lyrics Fetch
+
+    private func fetchLyricsPass(
+        for candidate: RemoteTrackCandidate,
+        skipExtensionID: String,
+        store: ExtensionStore
+    ) async -> String? {
+        activeOperationStatus = "Поиск текста песни..."
+        let candidateSources = candidate.allSources.filter { $0.extensionID != skipExtensionID }
+        let enabledExts = store.enabledDownloadExtensions
+
+        var targets: [(InstalledExtension, String)] = []
+        var visitedIDs: Set<String> = []
+
+        for src in candidateSources {
+            guard !visitedIDs.contains(src.extensionID),
+                  let ext = store.installedExtension(id: src.extensionID) ?? lastSearchExtensions[src.extensionID] else {
+                continue
+            }
+            visitedIDs.insert(ext.id)
+            let rawID = src.downloadURL.isEmpty ? src.id : src.downloadURL
+            targets.append((ext, rawID))
         }
 
-        ensureSignedSessionConfigured(for: ext, store: resolvedStore)
-
-        let targetURL: URL
-        if let replaceExistingURL {
-            targetURL = replaceExistingURL.deletingPathExtension().appendingPathExtension("m4a")
-        } else {
-            targetURL = uniqueDestinationURL(in: tracksDirectory, baseName: baseName, fileExtension: "m4a")
+        for ext in enabledExts {
+            guard ext.id != skipExtensionID, !visitedIDs.contains(ext.id) else { continue }
+            visitedIDs.insert(ext.id)
+            targets.append((ext, ""))
         }
 
-        let rawTrackID = candidate.downloadURL.isEmpty ? candidate.id : candidate.downloadURL
-        activeDownloadProgress = 0.08
-        activeOperationStatus = "Получение метаданных и ссылки (\(ext.displayName))..."
-        let pluginResult = try await executePluginDownload(
-            candidateID: candidate.id,
-            trackID: rawTrackID,
-            quality: resolvedQuality.rawValue,
-            allowFallback: resolvedFallback,
-            outputPath: targetURL.path,
-            script: script,
-            ext: ext
-        )
+        for (ext, trackID) in targets {
+            if isCandidateCancelled(candidate.id) || Task.isCancelled {
+                return nil
+            }
+            guard let script = store.readEntryScript(for: ext), !script.isEmpty else { continue }
+            ensureSignedSessionConfigured(for: ext, store: store)
 
-        if isCandidateCancelled(candidate.id) || Task.isCancelled {
-            try? fm.removeItem(atPath: pluginResult.filePath)
-            throw CancellationError()
+            appendLog(level: "INFO", category: "LYRICS:\(ext.id)", message: "Поиск текста для «\(candidate.artist) - \(candidate.title)»")
+            if let lrc = await executeLyricsLookup(
+                script: script,
+                ext: ext,
+                trackID: trackID,
+                title: candidate.title,
+                artist: candidate.artist,
+                album: candidate.album,
+                duration: candidate.duration
+            ) {
+                let cleaned = lrc.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleaned.isEmpty {
+                    appendLog(level: "INFO", category: "LYRICS:\(ext.id)", message: "Текст найден (\(cleaned.count) симв.)")
+                    return cleaned
+                }
+            }
         }
 
-        if let lrc = pluginResult.lyrics, !lrc.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            lyricsAvailableCandidateIDs.insert(candidate.id)
+        appendLog(level: "INFO", category: "LYRICS", message: "Текст не найден ни в одном плагине.")
+        return nil
+    }
+
+    private func executeLyricsLookup(
+        script: String,
+        ext: InstalledExtension,
+        trackID: String,
+        title: String,
+        artist: String,
+        album: String,
+        duration: TimeInterval
+    ) async -> String? {
+        await withCheckedContinuation { continuation in
+            workerQueue.async { [weak self] in
+                guard let self, let context = JSContext() else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                context.exceptionHandler = { _, exception in
+                    let msg = exception?.toString() ?? "Unknown JS exception"
+                    self.appendLog(level: "WARN", category: "LYRICS:\(ext.id)", message: "JS exception: \(msg)")
+                }
+
+                self.installHostBridge(into: context, extensionID: ext.id, reportDownloadProgress: false)
+                context.evaluateScript(script)
+
+                let settings = Self.buildSettingsJSON(for: ext.id)
+                let escapedTrackID = Self.jsonLiteral(trackID)
+                let escapedTitle = Self.jsonLiteral(title)
+                let escapedArtist = Self.jsonLiteral(artist)
+                let escapedAlbum = Self.jsonLiteral(album)
+                let durInt = Int(duration.rounded())
+
+                let invocation = """
+                (function() {
+                    var ext = globalThis.__registeredExtension;
+                    if (ext && typeof ext.initialize === 'function') {
+                        try { ext.initialize(\(settings.json)); } catch (e) {}
+                    }
+                    if (!ext) return "";
+                    var tid = \(escapedTrackID);
+                    var meta = { title: \(escapedTitle), artist: \(escapedArtist), album: \(escapedAlbum), duration: \(durInt) };
+                    var res = null;
+                    try {
+                        if (typeof ext.getLyrics === 'function') {
+                            res = tid ? ext.getLyrics(tid, meta) : ext.getLyrics(meta);
+                        } else if (typeof ext.fetchLyrics === 'function') {
+                            res = tid ? ext.fetchLyrics(tid, meta) : ext.fetchLyrics(meta);
+                        } else if (typeof ext.getLyricsLRC === 'function') {
+                            res = ext.getLyricsLRC(meta.artist, meta.title, meta.album, meta.duration);
+                        }
+                    } catch (e) {
+                        return "";
+                    }
+                    if (!res) return "";
+                    if (typeof res === 'string') return res;
+                    return res.synced_lyrics || res.lrc || res.lyrics || res.lyrics_lrc || "";
+                })();
+                """
+
+                let text = context.evaluateScript(invocation)?.toString()
+                if let text, text != "null", text != "undefined", !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    continuation.resume(returning: text)
+                } else {
+                    continuation.resume(returning: nil)
+                }
+            }
         }
-
-        appendLog(
-            level: "INFO",
-            category: "DOWNLOAD",
-            message: "Ответ плагина: requestedOutput=\"\(targetURL.path)\", returnedFile=\"\(pluginResult.filePath)\", container=\(pluginResult.actualContainer ?? "nil"), codec=\(pluginResult.audioCodec ?? "nil"), bitDepth=\(pluginResult.bitDepth.map(String.init) ?? "nil"), sampleRate=\(pluginResult.sampleRate.map { String(Int($0)) } ?? "nil"), album=\"\(pluginResult.album ?? candidate.album)\", coverURL=\(pluginResult.coverURL ?? candidate.artworkURL ?? "nil"), lyricsLen=\(pluginResult.lyrics?.count ?? 0)"
-        )
-
-        var savedURL = URL(fileURLWithPath: pluginResult.filePath)
-        savedURL = try await finalizeToALACIfNeeded(
-            savedURL: savedURL,
-            baseName: baseName,
-            tracksDirectory: tracksDirectory,
-            replaceExistingURL: replaceExistingURL,
-            candidate: candidate,
-            pluginResult: pluginResult
-        )
-
-        activeDownloadProgress = 1.0
-        lastStatus = "Сохранено: \(savedURL.lastPathComponent)"
-        appendLog(level: "INFO", category: "DOWNLOAD", message: "Финальный файл готов: \(savedURL.path)")
-        return savedURL
     }
 
     private func finalizeToALACIfNeeded(
